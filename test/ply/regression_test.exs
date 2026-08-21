@@ -443,4 +443,191 @@ defmodule Ply.RegressionTest do
       assert Ply.finite?(1)
     end
   end
+
+  # Defects introduced by the first round of fixes, found by the re-review.
+  describe "second-pass regressions" do
+    # A file opened with :raw is a {:file_descriptor, :prim_file, _} tuple —
+    # neither a pid nor a port — so a guard on those never fired and every
+    # stream leaked its descriptor until the VM hit :emfile.
+    test "streaming closes its file descriptor" do
+      count = fn ->
+        case File.ls("/dev/fd") do
+          {:ok, entries} -> length(entries)
+          _ -> nil
+        end
+      end
+
+      if before = count.() do
+        for _ <- 1..200 do
+          Fixtures.path("binary_le_cube.ply") |> Ply.stream!("vertex") |> Enum.take(1)
+        end
+
+        assert count.() - before < 50, "descriptors were not released"
+      end
+    end
+
+    test "a stream that raises still closes its descriptor" do
+      count = fn ->
+        case File.ls("/dev/fd") do
+          {:ok, entries} -> length(entries)
+          _ -> nil
+        end
+      end
+
+      if before = count.() do
+        for _ <- 1..100 do
+          try do
+            Fixtures.path("truncated.ply") |> Ply.stream!("vertex") |> Enum.to_list()
+          rescue
+            Ply.Error -> :ok
+          end
+        end
+
+        assert count.() - before < 50
+      end
+    end
+
+    # Narrowing ASCII to float32 fails on the *left-hand* match for an
+    # out-of-range value, which raises MatchError — not the ArgumentError the
+    # original rescue was written for.
+    test "an ASCII float beyond float32 range decodes to infinity, not a crash" do
+      for {text, expected} <- [
+            {"1e40", :infinity},
+            {"-1e40", :neg_infinity},
+            {"1e300", :infinity}
+          ] do
+        source = "ply\nformat ascii 1.0\nelement v 1\nproperty float x\nend_header\n#{text}\n"
+        assert Ply.read!({:binary, source}).elements["v"] == [%{"x" => expected}], text
+      end
+    end
+
+    test "a float64 property still accepts large values" do
+      source = "ply\nformat ascii 1.0\nelement v 1\nproperty double x\nend_header\n1e300\n"
+      assert [%{"x" => 1.0e300}] = Ply.read!({:binary, source}).elements["v"]
+    end
+
+    # An ASCII file could hold values the binary format cannot express, and
+    # columns/3 then truncated them — resurrecting the 300-becomes-44 defect
+    # on the read side.
+    test "an out-of-range ASCII integer is rejected rather than truncated" do
+      source = "ply\nformat ascii 1.0\nelement v 1\nproperty uchar r\nend_header\n300\n"
+
+      assert {:error, %{kind: :bad_value}} = Ply.read({:binary, source})
+      assert {:error, %{kind: :bad_value}} = Ply.columns({:binary, source}, "v")
+    end
+
+    test "a negative ASCII value for an unsigned property is rejected" do
+      source = "ply\nformat ascii 1.0\nelement v 1\nproperty uchar r\nend_header\n-1\n"
+      assert {:error, %{kind: :bad_value}} = Ply.read({:binary, source})
+    end
+
+    # check/2 coerced with `value / 1`, which raises on an integer too large
+    # to convert, and had no float64 bound at all.
+    test "check/2 handles integers too large to convert to a float" do
+      huge = String.to_integer(String.duplicate("9", 400))
+
+      assert {:error, _} = Ply.Types.check(huge, :float32)
+      assert {:error, _} = Ply.Types.check(huge, :float64)
+      assert Ply.Types.check(1.5, :float64) == :ok
+    end
+
+    @tag :tmp_dir
+    test "writing an unrepresentable value returns an error rather than raising", %{
+      tmp_dir: tmp_dir
+    } do
+      huge = String.to_integer(String.duplicate("9", 400))
+
+      header =
+        Header.build(:binary_little_endian, [
+          Element.new("v", 1, [Property.scalar("x", :float64)])
+        ])
+
+      assert {:error, %{kind: :bad_value}} =
+               Ply.write(Path.join(tmp_dir, "huge.ply"), header, %{"v" => [%{"x" => huge}]})
+
+      assert File.ls!(tmp_dir) == []
+    end
+
+    # The writer's `after` only closed the descriptor, so an exception from
+    # user data skipped temp-file cleanup entirely.
+    @tag :tmp_dir
+    test "a raising write leaves no temporary file", %{tmp_dir: tmp_dir} do
+      header = Header.build(:ascii, [Element.new("v", 1, [Property.scalar("x", :float32)])])
+
+      assert_raise BadMapError, fn ->
+        Ply.write(Path.join(tmp_dir, "out.ply"), header, %{"v" => [:not_a_map]})
+      end
+
+      assert File.ls!(tmp_dir) == []
+    end
+
+    # Locking the terminator style to the first line fixed consistent lone-CR
+    # files but silently mis-framed a header that switches part-way.
+    test "a header with mixed terminators keeps a correct data offset" do
+      head =
+        "ply\n" <>
+          "format binary_little_endian 1.0\relement v 1\rproperty uchar a\rproperty uchar b\rend_header\r"
+
+      source = head <> <<0x0A, 0x01>>
+
+      assert {:ok, header} = Header.parse(source)
+      assert header.data_offset == byte_size(head)
+      assert Ply.read!({:binary, source}).elements["v"] == [%{"a" => 0x0A, "b" => 1}]
+    end
+
+    # A bounded probe can be cut mid-line, and accepting an unterminated
+    # `end_header` puts data_offset one byte short — catastrophic on a binary
+    # body and invisible on an ASCII one.
+    test "a header larger than the probe window is reported, not silently mis-read" do
+      padding = String.duplicate("x", 1_048_576)
+
+      source =
+        "ply\nformat binary_little_endian 1.0\ncomment " <>
+          padding <> "\nelement v 1\nproperty uchar x\nend_header\n" <> <<42>>
+
+      assert {:error, %{kind: :bad_header}} = Ply.info({:binary, source})
+    end
+
+    test "reading past the end of an in-memory source does not raise ArgumentError" do
+      source =
+        "ply\nformat binary_little_endian 1.0\nelement v 4\nproperty float x\nend_header\n" <>
+          <<1.0::little-float-32>>
+
+      assert_raise Ply.Error, fn ->
+        {:binary, source} |> Ply.stream!("v", chunk_size: 1) |> Enum.to_list()
+      end
+    end
+
+    test ":only rejects a bare string instead of crashing" do
+      assert {:error, %{kind: :no_such_element}} =
+               Ply.read(Fixtures.path("ascii_cube.ply"), only: "vertex")
+    end
+
+    # A one-byte data_offset slip is catastrophic on a binary body and
+    # invisible on an ASCII one, and the suite had no CRLF binary fixture.
+    test "a CRLF-terminated binary header frames its body correctly" do
+      head =
+        Enum.join(
+          [
+            "ply",
+            "format binary_little_endian 1.0",
+            "element v 2",
+            "property float x",
+            "property uchar flag",
+            "end_header"
+          ],
+          "\r\n"
+        ) <> "\r\n"
+
+      body = <<1.5::little-float-32, 7, -2.5::little-float-32, 9>>
+
+      assert {:ok, header} = Header.parse(head <> body)
+      assert header.data_offset == byte_size(head)
+
+      assert Ply.read!({:binary, head <> body}).elements["v"] == [
+               %{"x" => 1.5, "flag" => 7},
+               %{"x" => -2.5, "flag" => 9}
+             ]
+    end
+  end
 end

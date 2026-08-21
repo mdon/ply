@@ -6,6 +6,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — second review pass
+
+The first fix round introduced two of these, which is the argument for
+reviewing again after fixing.
+
+- **`stream!/3` leaked a file descriptor on every call.** A file opened with
+  `:raw` is a `{:file_descriptor, :prim_file, _}` tuple — neither a pid nor a
+  port — so the close guard never matched and a long-running process would
+  reach `:emfile`. Descriptors are now closed on the normal path and on the
+  raising one, which `Stream.resource/3` does not cover.
+- **An ASCII float beyond float32 range raised `MatchError`.** Narrowing fails
+  on the left-hand match, not with the `ArgumentError` the rescue expected, so
+  the rescue was dead code. Magnitude is checked before converting.
+- **`columns/3` on ASCII truncated out-of-range values**, resurrecting the
+  300-becomes-44 defect on the read side. ASCII integers are now range-checked
+  against their declared type at parse time, so a text file can no longer hold
+  a value the binary format cannot express.
+- **`Types.check/2` raised `ArithmeticError`** on an integer too large to
+  convert to a float, and had no float64 bound at all.
+- **A failed write left its temporary file behind** when the failure was an
+  exception rather than an error tuple.
+- **A header with mixed terminators was off by one.** The style was locked by
+  the first line; it is now re-detected per line, which still resolves the
+  ambiguous lone-CR case against what the previous line did.
+- **A header larger than the 1 MiB probe window mis-decoded silently.** An
+  unterminated `end_header` is no longer accepted from a bounded probe.
+- Reading past the end of an in-memory source returned a short read instead of
+  raising `ArgumentError`, matching `:file.pread/3`.
+- `:only` given a bare string returns an error instead of a
+  `FunctionClauseError`.
+
 ### Fixed — from external code review
 
 - `stream!/3` no longer reads the whole file. Binary elements with a

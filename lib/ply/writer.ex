@@ -44,13 +44,29 @@ defmodule Ply.Writer do
 
     case File.open(tmp_path, [:write, :binary, :raw]) do
       {:ok, fd} ->
+        # An exception from user data — a row that is not a map, an
+        # enumerable that raises — must not leave the temporary file behind,
+        # so cleanup happens on the raising path too and the error is
+        # re-raised unchanged.
         result =
           try do
             with :ok <- :file.write(fd, Header.to_iodata(header)) do
               write_elements(fd, header, data)
             end
-          after
-            :file.close(fd)
+          rescue
+            exception ->
+              :file.close(fd)
+              File.rm(tmp_path)
+              reraise exception, __STACKTRACE__
+          catch
+            kind, reason ->
+              :file.close(fd)
+              File.rm(tmp_path)
+              :erlang.raise(kind, reason, __STACKTRACE__)
+          else
+            result ->
+              :file.close(fd)
+              result
           end
 
         finalize(result, tmp_path, path)

@@ -213,6 +213,10 @@ defmodule Ply.Types do
   # silently produces infinity.
   @float32_max 3.402_823_466_385_288_6e38
 
+  # Largest finite float64. An integer beyond this cannot be converted to a
+  # float at all, so it is compared as an integer.
+  @float64_max 1.797_693_134_862_315_7e308
+
   @doc """
   Checks that a value can be represented by a type without loss.
 
@@ -236,17 +240,18 @@ defmodule Ply.Types do
     end
   end
 
-  def check(value, type) when type in [:float32, :float64] do
-    cond do
-      not is_number(value) ->
-        {:error, "expected a number for #{type}, got #{inspect(value)}"}
-
-      type == :float32 and abs(value / 1) > @float32_max ->
-        {:error, "#{value} overflows float32 and would be written as infinity"}
-
-      true ->
-        :ok
+  def check(value, type) when type in [:float32, :float64] and is_number(value) do
+    # `abs(value / 1)` raises ArithmeticError on an integer too large to
+    # convert, so magnitude is compared without coercing first.
+    if overflows?(value, type) do
+      {:error, "#{inspect(value)} overflows #{type} and would be written as infinity"}
+    else
+      :ok
     end
+  end
+
+  def check(value, type) when type in [:float32, :float64] do
+    {:error, "expected a number for #{type}, got #{inspect(value)}"}
   end
 
   def check(value, type) when is_integer(value) do
@@ -262,6 +267,18 @@ defmodule Ply.Types do
   def check(value, type) do
     {:error, "expected an integer for #{type}, got #{inspect(value)}"}
   end
+
+  # An integer beyond float64's range cannot be converted at all, so the
+  # conversion itself is the test; anything that survives it is compared as a
+  # float. Writing the bounds as literals would mean two 300-digit constants.
+  defp overflows?(value, type) when is_integer(value) do
+    overflows?(value * 1.0, type)
+  rescue
+    ArithmeticError -> true
+  end
+
+  defp overflows?(value, :float32), do: abs(value) > @float32_max
+  defp overflows?(value, :float64), do: abs(value) > @float64_max
 
   @doc """
   Encodes a scalar value to its binary representation.
@@ -327,9 +344,12 @@ defmodule Ply.Types do
     end
   end
 
-  def parse_ascii(text, _integer_type) do
+  def parse_ascii(text, integer_type) do
+    # The declared type is enforced here rather than ignored: without it an
+    # ASCII file can hold 300 in a `uchar`, which no binary file can express
+    # and which this library's own writer rejects.
     case Integer.parse(text) do
-      {v, ""} -> {:ok, v}
+      {value, ""} -> if check(value, integer_type) == :ok, do: {:ok, value}, else: :error
       _ -> :error
     end
   end
@@ -347,12 +367,22 @@ defmodule Ply.Types do
   # agreeing, which is what a reader of the same model in two encodings
   # expects. Overflow is left as infinity rather than raising, matching how
   # the binary path reports an out-of-range float.
+  # Rounding through float32 keeps ASCII and binary agreeing. A value beyond
+  # float32's range encodes to an infinity bit pattern, which then fails the
+  # left-hand match rather than raising ArgumentError — so the magnitude is
+  # checked first instead of relying on a rescue.
   defp narrow({:ok, value}, :float32) when is_float(value) do
-    <<narrowed::little-float-32>> = <<value::little-float-32>>
-    {:ok, narrowed}
-  rescue
-    ArgumentError -> {:ok, if(value > 0, do: :infinity, else: :neg_infinity)}
+    cond do
+      value > @float32_max -> {:ok, :infinity}
+      value < -@float32_max -> {:ok, :neg_infinity}
+      true -> {:ok, round_to_float32(value)}
+    end
   end
 
   defp narrow(result, _type), do: result
+
+  defp round_to_float32(value) do
+    <<narrowed::little-float-32>> = <<value::little-float-32>>
+    narrowed
+  end
 end

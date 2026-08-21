@@ -119,7 +119,9 @@ defmodule Ply do
   @spec info(source()) :: {:ok, Header.t()} | {:error, Error.t()}
   def info(source) do
     with {:ok, probe} <- read_probe(source) do
-      Header.parse(probe)
+      # A probe that filled the buffer may have been cut mid-line, so the
+      # parser must not treat an unterminated `end_header` as complete.
+      Header.parse(probe, complete?: byte_size(probe) < @header_probe_bytes)
     end
   end
 
@@ -426,6 +428,13 @@ defmodule Ply do
 
   defp validate_only(_header, nil), do: {:ok, nil}
 
+  defp validate_only(_header, only) when not is_list(only) do
+    {:error,
+     Error.new(:no_such_element,
+       detail: ":only expects a list of element names, got #{inspect(only)}"
+     )}
+  end
+
   defp validate_only(header, only) when is_list(only) do
     case Enum.reject(only, &match?({:ok, _}, Header.element(header, &1))) do
       [] ->
@@ -603,8 +612,18 @@ defmodule Ply do
     end
   end
 
-  defp stream_close(%{fd: fd}) when is_pid(fd) or is_port(fd), do: :file.close(fd)
+  # A file opened with `:raw` is a `{:file_descriptor, :prim_file, _}` tuple —
+  # neither a pid nor a port — so guarding on those never fired and every
+  # stream leaked its descriptor until the VM hit :emfile.
+  defp stream_close(%{fd: nil}), do: :ok
+  defp stream_close(%{fd: {:memory, _}}), do: :ok
+  defp stream_close(%{fd: fd}), do: close_quietly(fd)
   defp stream_close(_state), do: :ok
+
+  defp close_quietly(fd) do
+    _ = :file.close(fd)
+    :ok
+  end
 
   defp stream_next(%{remaining: 0} = state), do: {:halt, state}
 
@@ -625,6 +644,7 @@ defmodule Ply do
          %{state | offset: offset, remaining: state.remaining - take, row: state.row + take}}
 
       {:error, error} ->
+        stream_close(state)
         raise error
     end
   end
@@ -662,11 +682,20 @@ defmodule Ply do
      }}
   end
 
-  defp emit({:error, error}, _state, _take), do: raise(error)
+  defp emit({:error, error}, state, _take) do
+    stream_close(state)
+    raise error
+  end
 
   defp read_at(%{fd: {:memory, contents}}, offset, want) do
-    available = max(byte_size(contents) - offset, 0)
-    binary_part(contents, offset, min(want, available))
+    # `binary_part/3` is badarg once offset passes the end, so the offset is
+    # clamped and a short read is returned — the same shape `:file.pread/3`
+    # gives at EOF, so both paths fail identically downstream.
+    if offset >= byte_size(contents) do
+      <<>>
+    else
+      binary_part(contents, offset, min(want, byte_size(contents) - offset))
+    end
   end
 
   defp read_at(%{fd: fd}, offset, want) do

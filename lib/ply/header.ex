@@ -90,10 +90,12 @@ defmodule Ply.Header do
   The binary need only contain the header; anything after `end_header` is
   ignored, so callers can pass a bounded prefix of a large file.
   """
-  @spec parse(binary()) :: {:ok, t()} | {:error, Error.t()}
-  def parse(binary) when is_binary(binary) do
+  @spec parse(binary(), keyword()) :: {:ok, t()} | {:error, Error.t()}
+  def parse(binary, opts \\ []) when is_binary(binary) do
+    complete? = Keyword.get(opts, :complete?, true)
+
     with {:ok, rest, offset, style} <- parse_magic(binary) do
-      parse_preamble(rest, offset, style, [])
+      parse_preamble(rest, offset, style, [], complete?)
     end
   end
 
@@ -182,7 +184,7 @@ defmodule Ply.Header do
 
   defp parse_magic(binary) do
     case take_line(binary, :unknown) do
-      {line, rest, consumed, style} ->
+      {line, rest, consumed, style, _terminated?} ->
         if String.trim_trailing(line) == @magic do
           {:ok, rest, consumed, style}
         else
@@ -197,24 +199,36 @@ defmodule Ply.Header do
 
   # The specification puts `format` on the second line, but exporters do emit
   # comments ahead of it, so they are collected rather than rejected.
-  defp parse_preamble(binary, offset, style, comments) do
+  defp parse_preamble(binary, offset, style, comments, complete?) do
     case take_line(binary, style) do
       :eof ->
         {:error,
          Error.new(:bad_header, offset: offset, detail: "header ended before the format line")}
 
-      {line, rest, consumed, style} ->
+      {line, rest, consumed, style, _terminated?} ->
         next_offset = offset + consumed
 
         case String.split(String.trim(line), ~r/\s+/, trim: true) do
           ["format", format, version] ->
-            start_body(format, version, rest, offset, next_offset, style, comments)
+            start_body(format, version, rest, offset, next_offset, style, comments, complete?)
 
           ["comment" | words] ->
-            parse_preamble(rest, next_offset, style, [comment(:comment, words, line) | comments])
+            parse_preamble(
+              rest,
+              next_offset,
+              style,
+              [comment(:comment, words, line) | comments],
+              complete?
+            )
 
           ["obj_info" | words] ->
-            parse_preamble(rest, next_offset, style, [comment(:obj_info, words, line) | comments])
+            parse_preamble(
+              rest,
+              next_offset,
+              style,
+              [comment(:obj_info, words, line) | comments],
+              complete?
+            )
 
           _ ->
             {:error,
@@ -226,12 +240,20 @@ defmodule Ply.Header do
     end
   end
 
-  defp start_body(format, version, rest, offset, next_offset, style, comments) do
+  defp start_body(format, version, rest, offset, next_offset, style, comments, complete?) do
     case decode_format(format) do
       {:ok, format} ->
         warn_unknown_version(version)
 
-        acc = %{format: format, version: version, elements: [], comments: comments, style: style}
+        acc = %{
+          format: format,
+          version: version,
+          elements: [],
+          comments: comments,
+          style: style,
+          complete?: complete?
+        }
+
         parse_body(rest, next_offset, acc)
 
       :error ->
@@ -260,19 +282,32 @@ defmodule Ply.Header do
         {:error,
          Error.new(:bad_header, offset: offset, detail: "header ended before \"end_header\"")}
 
-      {line, rest, consumed, style} ->
+      {line, rest, consumed, style, terminated?} ->
         words = String.split(String.trim(line), ~r/\s+/, trim: true)
-        parse_directive(words, line, rest, offset, offset + consumed, %{acc | style: style})
+        acc = %{acc | style: style}
+        parse_directive(words, line, rest, offset, offset + consumed, acc, terminated?)
     end
   end
 
-  defp parse_directive(["end_header"], _line, _rest, _offset, next_offset, acc) do
+  # An `end_header` with no terminator is only trustworthy when the caller
+  # passed the whole file. From a bounded probe it may be a fragment cut
+  # mid-line, and accepting it would put `data_offset` one byte short — which
+  # silently shifts every field of a binary body.
+  defp parse_directive(["end_header"], _line, _rest, offset, _next, %{complete?: false}, false) do
+    {:error,
+     Error.new(:bad_header,
+       offset: offset,
+       detail: "header appears to be truncated: \"end_header\" has no line terminator"
+     )}
+  end
+
+  defp parse_directive(["end_header"], _line, _rest, _offset, next_offset, acc, _terminated?) do
     finish(acc, next_offset)
   end
 
   # Trailing text on the terminator line means the file is not shaped the way
   # this parser assumes, and the body would start at the wrong byte.
-  defp parse_directive(["end_header" | extra], _line, _rest, offset, _next, _acc) do
+  defp parse_directive(["end_header" | extra], _line, _rest, offset, _next, _acc, _terminated?) do
     {:error,
      Error.new(:bad_header,
        offset: offset,
@@ -280,21 +315,29 @@ defmodule Ply.Header do
      )}
   end
 
-  defp parse_directive(["comment" | words], line, rest, _offset, next_offset, acc) do
+  defp parse_directive(["comment" | words], line, rest, _offset, next_offset, acc, _terminated?) do
     parse_body(rest, next_offset, %{
       acc
       | comments: [comment(:comment, words, line) | acc.comments]
     })
   end
 
-  defp parse_directive(["obj_info" | words], line, rest, _offset, next_offset, acc) do
+  defp parse_directive(["obj_info" | words], line, rest, _offset, next_offset, acc, _terminated?) do
     parse_body(rest, next_offset, %{
       acc
       | comments: [comment(:obj_info, words, line) | acc.comments]
     })
   end
 
-  defp parse_directive(["element", name, count], _line, rest, offset, next_offset, acc) do
+  defp parse_directive(
+         ["element", name, count],
+         _line,
+         rest,
+         offset,
+         next_offset,
+         acc,
+         _terminated?
+       ) do
     cond do
       Enum.any?(acc.elements, fn {existing, _, _} -> existing == name end) ->
         {:error,
@@ -318,7 +361,7 @@ defmodule Ply.Header do
     end
   end
 
-  defp parse_directive(["property" | words], _line, rest, offset, next_offset, acc) do
+  defp parse_directive(["property" | words], _line, rest, offset, next_offset, acc, _terminated?) do
     with {:ok, property} <- parse_property(words, offset),
          {:ok, elements} <- attach_property(acc.elements, property, offset) do
       parse_body(rest, next_offset, %{acc | elements: elements})
@@ -327,11 +370,11 @@ defmodule Ply.Header do
 
   # Blank lines are not legal, but they are harmless and appear in
   # hand-edited files. Skipping beats failing.
-  defp parse_directive([], _line, rest, _offset, next_offset, acc) do
+  defp parse_directive([], _line, rest, _offset, next_offset, acc, _terminated?) do
     parse_body(rest, next_offset, acc)
   end
 
-  defp parse_directive([unknown | _], _line, _rest, offset, _next_offset, _acc) do
+  defp parse_directive([unknown | _], _line, _rest, offset, _next_offset, _acc, _terminated?) do
     {:error,
      Error.new(:bad_header,
        offset: offset,
@@ -428,18 +471,19 @@ defmodule Ply.Header do
   # terminator plus a data byte.
   @typep style :: :unknown | :lf | :crlf | :cr
 
-  @spec take_line(binary(), style()) :: {String.t(), binary(), pos_integer(), style()} | :eof
+  @spec take_line(binary(), style()) ::
+          {String.t(), binary(), pos_integer(), style(), boolean()} | :eof
   defp take_line(<<>>, _style), do: :eof
 
   defp take_line(binary, style) do
     case :binary.match(binary, ["\r\n", "\n", "\r"]) do
       :nomatch ->
-        {binary, <<>>, byte_size(binary), style}
+        {binary, <<>>, byte_size(binary), style, false}
 
       {pos, len} ->
         len = adjust_for_style(binary, pos, len, style)
         <<line::binary-size(pos), _terminator::binary-size(len), rest::binary>> = binary
-        {line, rest, pos + len, detect_style(binary, pos, len, style)}
+        {line, rest, pos + len, detect_style(binary, pos, len, style), true}
     end
   end
 
@@ -451,10 +495,14 @@ defmodule Ply.Header do
 
   defp adjust_for_style(_binary, _pos, len, _style), do: len
 
-  defp detect_style(_binary, _pos, _len, style) when style != :unknown, do: style
-  defp detect_style(_binary, _pos, 2, :unknown), do: :crlf
+  # The style is re-detected on every line rather than locked by the first.
+  # Locking it fixed consistent lone-CR files but silently mis-framed a header
+  # that changes terminator part-way through; tracking the most recent one
+  # handles both, because the ambiguous `\r\n` is only ever resolved against
+  # what the *previous* line did.
+  defp detect_style(_binary, _pos, 2, _style), do: :crlf
 
-  defp detect_style(binary, pos, 1, :unknown) do
+  defp detect_style(binary, pos, 1, _style) do
     if :binary.at(binary, pos) == ?\r, do: :cr, else: :lf
   end
 end
