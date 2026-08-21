@@ -1,0 +1,7 @@
+ply
+format ascii 1.0
+element vertex 5
+property float x
+end_header
+1.0
+2.0

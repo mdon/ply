@@ -1,0 +1,10 @@
+ply
+format ascii 1.0
+comment a comment
+obj_info num_cols 3
+obj_info num_rows 0
+element vertex 0
+property float x
+element face 0
+property list uchar int vertex_indices
+end_header

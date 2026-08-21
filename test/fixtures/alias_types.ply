@@ -1,0 +1,11 @@
+ply
+format ascii 1.0
+element vertex 2
+property float32 x
+property float32 y
+property float64 z
+property uint8 flag
+property int16 code
+end_header
+1.0 2.0 3.0 7 -9
+4.0 5.0 6.0 8 -10
