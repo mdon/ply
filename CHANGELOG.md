@@ -6,6 +6,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — third review pass
+
+- **A float too small for `float32` was accepted and flushed to zero.** The
+  exact mirror of the overflow case, which was already rejected with its own
+  message — a nonzero value was written as `0.0` and the write reported
+  success. `finite?/1` cannot detect this, because `0.0` is an ordinary float.
+  Ordinary rounding (`0.1` losing digits) is still accepted; only total loss
+  of the value is an error.
+- **A comment containing a line break fabricated header directives.** The
+  header is line-oriented, so `comments: ["hi\nelement ghost 99"]` wrote a
+  header declaring an element the caller never asked for — and the reader
+  believed it. Comments now reject line breaks, and element and property
+  names reject whitespace and emptiness, since header fields are
+  whitespace-delimited.
+- A blank line before the `format` line is now tolerated, matching the
+  existing behaviour after it.
+
 ### Fixed — second review pass
 
 The first fix round introduced two of these, which is the argument for

@@ -31,7 +31,9 @@ defmodule Ply.Property do
       %Ply.Property{name: "x", type: :float32}
   """
   @spec scalar(String.t(), Types.t()) :: t()
-  def scalar(name, type) when is_binary(name), do: %__MODULE__{name: name, type: type}
+  def scalar(name, type) when is_binary(name) do
+    %__MODULE__{name: Ply.Header.validate_name!(name, "property"), type: type}
+  end
 
   @doc """
   Builds a list property.
@@ -41,7 +43,10 @@ defmodule Ply.Property do
   """
   @spec list(String.t(), Types.t(), Types.t()) :: t()
   def list(name, count_type, value_type) when is_binary(name) do
-    %__MODULE__{name: name, type: {:list, count_type, value_type}}
+    %__MODULE__{
+      name: Ply.Header.validate_name!(name, "property"),
+      type: {:list, count_type, value_type}
+    }
   end
 
   @doc """

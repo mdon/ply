@@ -44,7 +44,7 @@ defmodule Ply.Element do
   @spec new(String.t(), non_neg_integer(), [Property.t()]) :: t()
   def new(name, count, properties) when is_binary(name) and is_integer(count) and count >= 0 do
     %__MODULE__{
-      name: name,
+      name: Ply.Header.validate_name!(name, "element"),
       count: count,
       properties: properties,
       record_size: compute_record_size(properties)

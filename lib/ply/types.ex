@@ -218,12 +218,18 @@ defmodule Ply.Types do
   @float64_max 1.797_693_134_862_315_7e308
 
   @doc """
-  Checks that a value can be represented by a type without loss.
+  Checks that a value can be stored by a type without being destroyed.
 
   `encode_scalar/3` assumes valid input for speed; this is the gate callers
   use before writing. Without it an out-of-range integer wraps silently —
-  `300` stored as `uchar` becomes `44` — and an oversized float becomes
-  infinity, both of which corrupt a file that reports as written cleanly.
+  `300` stored as `uchar` becomes `44` — an oversized float becomes infinity,
+  and an undersized one becomes zero; all three corrupt a file that reports
+  as written cleanly.
+
+  This checks *representability*, not precision. Storing `0.1` as `float32`
+  loses digits and is accepted, because that rounding is inherent to the
+  format; rejecting it would make the type unusable. What is rejected is a
+  value that cannot survive at all.
 
       iex> Ply.Types.check(300, :uint8)
       {:error, "300 is outside the range of uint8 (0..255)"}
@@ -243,10 +249,15 @@ defmodule Ply.Types do
   def check(value, type) when type in [:float32, :float64] and is_number(value) do
     # `abs(value / 1)` raises ArithmeticError on an integer too large to
     # convert, so magnitude is compared without coercing first.
-    if overflows?(value, type) do
-      {:error, "#{inspect(value)} overflows #{type} and would be written as infinity"}
-    else
-      :ok
+    cond do
+      overflows?(value, type) ->
+        {:error, "#{inspect(value)} overflows #{type} and would be written as infinity"}
+
+      underflows?(value, type) ->
+        {:error, "#{inspect(value)} underflows #{type} and would be written as zero"}
+
+      true ->
+        :ok
     end
   end
 
@@ -279,6 +290,21 @@ defmodule Ply.Types do
 
   defp overflows?(value, :float32), do: abs(value) > @float32_max
   defp overflows?(value, :float64), do: abs(value) > @float64_max
+
+  # The mirror of overflow, and the more insidious direction: a nonzero value
+  # too small for the type flushes to zero, so the write succeeds and the
+  # value is simply gone. `finite?/1` cannot detect it either — 0.0 is a
+  # perfectly ordinary float. Ordinary rounding (0.1 losing digits in
+  # float32) is not an error; total loss of the value is.
+  defp underflows?(0, _type), do: false
+  defp underflows?(+0.0, _type), do: false
+  defp underflows?(value, :float32), do: encodes_to_zero?(value, :float32)
+  defp underflows?(_value, :float64), do: false
+
+  defp encodes_to_zero?(value, :float32) do
+    <<encoded::little-float-32>> = <<value::little-float-32>>
+    encoded == 0.0
+  end
 
   @doc """
   Encodes a scalar value to its binary representation.

@@ -630,4 +630,88 @@ defmodule Ply.RegressionTest do
              ]
     end
   end
+
+  # Findings from the re-review's supplementary pass.
+  describe "third-pass regressions" do
+    # The exact mirror of the overflow case, which was already rejected with
+    # its own message and test. A nonzero value flushes to zero, the write
+    # reports :ok, and the value is simply gone — finite?/1 cannot spot it,
+    # because 0.0 is a perfectly ordinary float.
+    test "a float too small for float32 is rejected rather than flushed to zero" do
+      assert {:error, detail} = Ply.Types.check(1.0e-50, :float32)
+      assert detail =~ "underflows"
+    end
+
+    test "float64 has range for values float32 cannot hold" do
+      assert Ply.Types.check(1.0e-50, :float64) == :ok
+    end
+
+    test "ordinary float32 rounding is still accepted" do
+      # 0.1 loses digits in float32. That is inherent to the format; rejecting
+      # it would make the type unusable. Only total loss is an error.
+      assert Ply.Types.check(0.1, :float32) == :ok
+      assert Ply.Types.check(1.2e-38, :float32) == :ok
+      assert Ply.Types.check(0.0, :float32) == :ok
+      assert Ply.Types.check(0, :float32) == :ok
+    end
+
+    @tag :tmp_dir
+    test "writing an underflowing value returns an error", %{tmp_dir: tmp_dir} do
+      header =
+        Header.build(:binary_little_endian, [
+          Element.new("v", 1, [Property.scalar("x", :float32)])
+        ])
+
+      assert {:error, %{kind: :bad_value}} =
+               Ply.write(Path.join(tmp_dir, "u.ply"), header, %{"v" => [%{"x" => 1.0e-50}]})
+    end
+
+    # The header is line-oriented, so a newline in a comment does not stay in
+    # the comment. "hi\nelement ghost 99" wrote a header declaring an element
+    # the caller never asked for, and the reader believed it.
+    test "a comment containing a line break is refused" do
+      for text <- ["hi\nelement ghost 99", "carriage\rreturn"] do
+        assert_raise ArgumentError, ~r/line break/, fn ->
+          Header.build(:ascii, [], comments: [text])
+        end
+      end
+    end
+
+    test "element and property names may not contain whitespace or be empty" do
+      assert_raise ArgumentError, ~r/whitespace/, fn -> Element.new("bad name", 1, []) end
+      assert_raise ArgumentError, ~r/whitespace/, fn -> Property.scalar("bad name", :float32) end
+
+      assert_raise ArgumentError, ~r/whitespace/, fn ->
+        Property.list("bad name", :uint8, :int32)
+      end
+
+      assert_raise ArgumentError, ~r/empty/, fn -> Element.new("", 1, []) end
+      assert_raise ArgumentError, ~r/empty/, fn -> Property.scalar("", :float32) end
+    end
+
+    test "ordinary names are unaffected" do
+      assert Element.new("vertex", 1, []).name == "vertex"
+      assert Property.scalar("f_dc_0", :float32).name == "f_dc_0"
+      assert Property.list("vertex_indices", :uint8, :int32).name == "vertex_indices"
+    end
+
+    test "a built header round-trips through parse without gaining elements" do
+      header =
+        Header.build(:ascii, [Element.new("v", 1, [Property.scalar("x", :float32)])],
+          comments: ["a normal comment"]
+        )
+
+      rendered = header |> Header.to_iodata() |> IO.iodata_to_binary()
+      {:ok, reparsed} = Header.parse(rendered <> "1.0\n")
+
+      assert Enum.map(reparsed.elements, & &1.name) == ["v"]
+    end
+
+    # Blank lines were skipped after the format line but hard-failed before
+    # it, which is exactly where a hand-edited file puts one.
+    test "a blank line is tolerated on either side of the format line" do
+      assert {:ok, _} = Header.parse("ply\n\nformat ascii 1.0\nend_header\n")
+      assert {:ok, _} = Header.parse("ply\nformat ascii 1.0\n\nend_header\n")
+    end
+  end
 end

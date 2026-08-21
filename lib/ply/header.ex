@@ -80,9 +80,44 @@ defmodule Ply.Header do
   end
 
   defp normalize_comment({kind, text}) when kind in [:comment, :obj_info] and is_binary(text),
-    do: {kind, text}
+    do: {kind, validate_line!(text, "comment")}
 
-  defp normalize_comment(text) when is_binary(text), do: {:comment, text}
+  defp normalize_comment(text) when is_binary(text),
+    do: {:comment, validate_line!(text, "comment")}
+
+  # The header is line-oriented, so a newline inside a comment does not stay
+  # inside the comment — it becomes a new header line. A comment of
+  # "hi\nelement ghost 99" writes a header declaring an element the caller
+  # never asked for, and the reader believes it.
+  defp validate_line!(text, what) do
+    if String.contains?(text, ["\n", "\r"]) do
+      raise ArgumentError,
+            "a #{what} may not contain a line break — it would be read back as " <>
+              "additional header directives (got #{inspect(text)})"
+    end
+
+    text
+  end
+
+  defp article("element"), do: "an element"
+  defp article(what), do: "a #{what}"
+
+  @doc false
+  @spec validate_name!(String.t(), String.t()) :: String.t()
+  def validate_name!(name, what) when is_binary(name) do
+    cond do
+      name == "" ->
+        raise ArgumentError, "#{article(what)} name may not be empty"
+
+      String.match?(name, ~r/\s/) ->
+        raise ArgumentError,
+              "#{article(what)} name may not contain whitespace — header fields are " <>
+                "whitespace-delimited, so it would not read back (got #{inspect(name)})"
+
+      true ->
+        name
+    end
+  end
 
   @doc """
   Parses a PLY header from the start of a binary.
@@ -229,6 +264,11 @@ defmodule Ply.Header do
               [comment(:obj_info, words, line) | comments],
               complete?
             )
+
+          [] ->
+            # Skipped after the format line too; hand-edited files get blank
+            # lines in either position and failing on only one is arbitrary.
+            parse_preamble(rest, next_offset, style, comments, complete?)
 
           _ ->
             {:error,
