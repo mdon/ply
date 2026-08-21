@@ -436,7 +436,13 @@ defmodule Ply.RegressionTest do
     # Term ordering puts every number below every atom, so `:nan > 0.5` is
     # true and a naive filter keeps exactly the rows it meant to drop.
     test "finite?/1 exists because comparisons silently mislead" do
-      assert :nan > 0.5
+      # Shown through Enum.max/1 rather than a bare `:nan > 0.5`, because the
+      # compiler now rejects comparing an atom with a float directly — while
+      # the same comparison inside a sort or a max is exactly how this reaches
+      # real code, and there it still passes silently.
+      assert Enum.max([1.0, :nan, 3.0]) == :nan
+      assert Enum.filter([1.0, :nan, 3.0], &(&1 > 2.0)) == [:nan, 3.0]
+
       refute Ply.finite?(:nan)
       refute Ply.finite?(:infinity)
       assert Ply.finite?(0.5)

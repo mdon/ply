@@ -207,6 +207,15 @@ defmodule Ply do
 
   Raises for elements containing list properties — they have no columnar
   layout.
+
+  ## Options
+
+    * `:properties` — property names to extract. Others are skipped without
+      building a binary for them. A Gaussian splat carries around sixty
+      columns and a caller usually wants three, so this is the difference
+      between a few megabytes and most of a gigabyte:
+
+          Ply.columns!("capture.ply", "vertex", properties: ["x", "y", "z"])
   """
   @spec columns!(source(), String.t(), keyword()) :: %{String.t() => binary()}
   def columns!(source, element_name, opts \\ []), do: unwrap(columns(source, element_name, opts))
@@ -214,16 +223,47 @@ defmodule Ply do
   @doc "Non-raising form of `columns!/3`."
   @spec columns(source(), String.t(), keyword()) ::
           {:ok, %{String.t() => binary()}} | {:error, Error.t()}
-  def columns(source, element_name, _opts \\ []) do
+  def columns(source, element_name, opts \\ []) do
     with {:ok, binary} <- read_all(source),
          {:ok, header} <- Header.parse(binary),
          {:ok, element} <- fetch_element(header, element_name),
+         {:ok, only} <- validate_properties(element, opts[:properties]),
          {:ok, rest, offset} <- locate_element(binary, header, element_name) do
       if Header.binary?(header) do
-        Decoder.columns(rest, element, Header.endianness(header), offset)
+        Decoder.columns(rest, element, Header.endianness(header), offset, only)
       else
-        pack_ascii_columns(rest, element, offset)
+        pack_ascii_columns(rest, element, offset, only)
       end
+    end
+  end
+
+  defp validate_properties(_element, nil), do: {:ok, nil}
+
+  defp validate_properties(_element, names) when not is_list(names) do
+    {:error,
+     Error.new(:no_such_property,
+       detail: ":properties expects a list of property names, got #{inspect(names)}"
+     )}
+  end
+
+  # A misspelt property would otherwise come back as a silently absent key,
+  # and a caller reaching for `columns["nx"]` on a file that spells it
+  # `n_x` deserves to be told rather than handed a KeyError three frames later.
+  defp validate_properties(element, names) do
+    known = MapSet.new(element.properties, & &1.name)
+
+    case Enum.reject(names, &MapSet.member?(known, &1)) do
+      [] ->
+        {:ok, MapSet.new(names)}
+
+      missing ->
+        {:error,
+         Error.new(:no_such_property,
+           element: element.name,
+           detail:
+             "requested via :properties: #{Enum.join(missing, ", ")} — " <>
+               "#{element.name} has #{Enum.map_join(element.properties, ", ", & &1.name)}"
+         )}
     end
   end
 
@@ -537,10 +577,10 @@ defmodule Ply do
   # ASCII has no packed representation to slice, so the rows are decoded and
   # then packed. The result is identical; only the speed advantage is absent,
   # which is inherent to the format rather than a gap in the implementation.
-  defp pack_ascii_columns(lines, element, offset) do
+  defp pack_ascii_columns(lines, element, offset, only) do
     if Element.fixed_width?(element) do
       case Decoder.decode_ascii(lines, element, offset) do
-        {:ok, rows, _rest} -> {:ok, pack_rows(rows, element)}
+        {:ok, rows, _rest} -> {:ok, pack_rows(rows, element, only)}
         {:error, _} = error -> error
       end
     else
@@ -553,8 +593,10 @@ defmodule Ply do
     end
   end
 
-  defp pack_rows(rows, element) do
-    Map.new(element.properties, fn property ->
+  defp pack_rows(rows, element, only) do
+    element.properties
+    |> Enum.filter(&selected?(&1.name, only))
+    |> Map.new(fn property ->
       packed =
         rows
         |> Enum.map(
@@ -565,6 +607,9 @@ defmodule Ply do
       {property.name, packed}
     end)
   end
+
+  defp selected?(_name, nil), do: true
+  defp selected?(name, only), do: MapSet.member?(only, name)
 
   # --- streaming -------------------------------------------------------
 

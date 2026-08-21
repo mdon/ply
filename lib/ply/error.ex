@@ -25,6 +25,7 @@ defmodule Ply.Error do
     * `:invalid_list_count` — a list length exceeds the bytes remaining
     * `:variable_width` — an operation requiring fixed-width rows hit a list property
     * `:no_such_element` — the requested element is not present in the file
+    * `:no_such_property` — the requested property is not present in the element
     * `:count_mismatch` — supplied rows disagree with the count the header declares
     * `:trailing_data` — data remains after every declared element was read
     * `:io_error` — the file could not be opened or read
@@ -39,6 +40,7 @@ defmodule Ply.Error do
           | :invalid_list_count
           | :variable_width
           | :no_such_element
+          | :no_such_property
           | :count_mismatch
           | :trailing_data
           | :io_error
@@ -86,6 +88,7 @@ defmodule Ply.Error do
   defp describe(:invalid_list_count), do: "list length exceeds the remaining data"
   defp describe(:variable_width), do: "operation requires fixed-width rows"
   defp describe(:no_such_element), do: "no such element"
+  defp describe(:no_such_property), do: "no such property"
   defp describe(:count_mismatch), do: "supplied rows disagree with the declared count"
   defp describe(:trailing_data), do: "data remains after the last declared element"
   defp describe(:io_error), do: "could not read the file"

@@ -4,7 +4,18 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.0] — 2026-08-21
+
+Initial release.
+
+### Added
+
+- **`columns/3` and `columns!/3` take a `:properties` option.** They already
+  accepted an options list and ignored it, so a caller wanting three of a
+  splat's sixty columns got all sixty and discarded the rest — most of a
+  gigabyte of packed binary on a real capture. Unwanted properties are now
+  walked for their offsets but never sliced. An unknown name is reported as
+  `:no_such_property` rather than surfacing as a missing key further on.
 
 ### Fixed — third review pass
 

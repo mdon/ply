@@ -85,6 +85,14 @@ Nx.from_binary(columns["x"], :f32) # zero-copy
 Output is little-endian regardless of the source file's byte order, so you
 get one predictable layout. Big-endian inputs are byte-swapped on the way out.
 
+Ask for only the properties you need. A Gaussian splat carries around sixty
+columns and most callers want three, so on a gigabyte capture this is the
+difference between a few megabytes of output and most of a gigabyte:
+
+```elixir
+Ply.columns!("capture.ply", "vertex", properties: ["x", "y", "z"])
+```
+
 ### Write a file
 
 PLY requires element counts and a property schema up front, so writing takes

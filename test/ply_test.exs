@@ -169,6 +169,76 @@ defmodule PlyTest do
     end
   end
 
+  describe "columns!/3 with :properties" do
+    # A splat carries around sixty columns and callers want three. Decoding
+    # the rest costs most of a gigabyte on a real capture and is then thrown
+    # away by the caller.
+    test "extracts only the requested properties" do
+      columns =
+        Ply.columns!(Fixtures.path("splat_sh0.ply"), "vertex", properties: ["x", "y", "z"])
+
+      assert Map.keys(columns) |> Enum.sort() == ["x", "y", "z"]
+      assert byte_size(columns["x"]) == 16
+    end
+
+    # The offsets of later columns depend on the widths of earlier ones, so a
+    # filter that skips a property must still advance past it. Asking for a
+    # trailing column is what catches an implementation that doesn't.
+    test "a filtered column holds the same bytes as an unfiltered one" do
+      all = Ply.columns!(Fixtures.path("splat_sh0.ply"), "vertex")
+
+      for name <- Map.keys(all) do
+        filtered = Ply.columns!(Fixtures.path("splat_sh0.ply"), "vertex", properties: [name])
+
+        assert filtered == %{name => all[name]},
+               "#{name} decoded differently when it was the only column requested"
+      end
+    end
+
+    test "works on ASCII sources too" do
+      all = Ply.columns!(Fixtures.path("ascii_cube.ply"), "vertex")
+      filtered = Ply.columns!(Fixtures.path("ascii_cube.ply"), "vertex", properties: ["y"])
+
+      assert filtered == %{"y" => all["y"]}
+    end
+
+    test "works on big-endian sources too" do
+      all = Ply.columns!(Fixtures.path("binary_be_cube.ply"), "vertex")
+      filtered = Ply.columns!(Fixtures.path("binary_be_cube.ply"), "vertex", properties: ["z"])
+
+      assert filtered == %{"z" => all["z"]}
+    end
+
+    # A misspelt name would otherwise come back as an absent key and fail as a
+    # KeyError several frames away from the mistake.
+    test "an unknown property is reported with the available names" do
+      assert {:error, %{kind: :no_such_property, detail: detail}} =
+               Ply.columns(Fixtures.path("splat_sh0.ply"), "vertex", properties: ["x", "nope"])
+
+      assert detail =~ "nope"
+      assert detail =~ "x"
+      refute detail =~ ", x, "
+    end
+
+    test "a non-list is reported rather than silently ignored" do
+      assert {:error, %{kind: :no_such_property}} =
+               Ply.columns(Fixtures.path("splat_sh0.ply"), "vertex", properties: "x")
+    end
+
+    test "an empty list yields no columns" do
+      assert {:ok, columns} =
+               Ply.columns(Fixtures.path("splat_sh0.ply"), "vertex", properties: [])
+
+      assert columns == %{}
+    end
+
+    test "nil is the same as asking for everything" do
+      all = Ply.columns!(Fixtures.path("splat_sh0.ply"), "vertex")
+
+      assert Ply.columns!(Fixtures.path("splat_sh0.ply"), "vertex", properties: nil) == all
+    end
+  end
+
   describe "error reporting" do
     test "a truncated body names the element, row, and byte offset" do
       assert {:error, error} = Ply.read(Fixtures.path("truncated.ply"))

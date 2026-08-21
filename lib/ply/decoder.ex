@@ -390,12 +390,24 @@ defmodule Ply.Decoder do
 
   Returns `{:error, %Ply.Error{kind: :variable_width}}` for elements
   containing list properties, which have no columnar representation.
+
+  `only` names the properties to extract; `nil` extracts all of them. Every
+  property is still walked, because a column's offset depends on the widths of
+  those before it — but the unwanted ones are never sliced, which is the whole
+  saving on a splat file where three of sixty columns are wanted.
   """
-  @spec columns(binary(), Element.t(), Types.endianness(), non_neg_integer()) ::
-          {:ok, %{String.t() => binary()}} | {:error, Error.t()}
-  def columns(binary, %Element{} = element, endianness, base_offset) do
+  @spec columns(
+          binary(),
+          Element.t(),
+          Types.endianness(),
+          non_neg_integer(),
+          MapSet.t(String.t()) | nil
+        ) :: {:ok, %{String.t() => binary()}} | {:error, Error.t()}
+  def columns(binary, element, endianness, base_offset, only \\ nil)
+
+  def columns(binary, %Element{} = element, endianness, base_offset, only) do
     if Element.fixed_width?(element) do
-      extract_columns(binary, element, endianness, base_offset)
+      extract_columns(binary, element, endianness, base_offset, only)
     else
       {:error,
        Error.new(:variable_width,
@@ -406,7 +418,7 @@ defmodule Ply.Decoder do
     end
   end
 
-  defp extract_columns(binary, element, endianness, base_offset) do
+  defp extract_columns(binary, element, endianness, base_offset, only) do
     stride = element.record_size
     needed = stride * element.count
 
@@ -421,17 +433,30 @@ defmodule Ply.Decoder do
     else
       {columns, _} =
         Enum.map_reduce(element.properties, 0, fn property, prop_offset ->
-          width = Property.width(property)
-
-          column =
-            slice_column(binary, prop_offset, width, stride, element.count, endianness)
-
-          {{property.name, column}, prop_offset + width}
+          {
+            column_entry(binary, property, prop_offset, stride, element.count, endianness, only),
+            prop_offset + Property.width(property)
+          }
         end)
 
-      {:ok, Map.new(columns)}
+      {:ok, columns |> Enum.concat() |> Map.new()}
     end
   end
+
+  # Returns a single-entry list, or an empty one for a property that was not
+  # asked for. Every property is still walked so the running offset stays
+  # right; only the slicing is skipped.
+  defp column_entry(binary, property, prop_offset, stride, count, endianness, only) do
+    if wanted?(property.name, only) do
+      width = Property.width(property)
+      [{property.name, slice_column(binary, prop_offset, width, stride, count, endianness)}]
+    else
+      []
+    end
+  end
+
+  defp wanted?(_name, nil), do: true
+  defp wanted?(name, only), do: MapSet.member?(only, name)
 
   defp slice_column(binary, prop_offset, width, stride, count, endianness) do
     swap? = endianness == :big and width > 1
