@@ -1,46 +1,154 @@
-# ply
+# Ply
 
-> ⚠️ **STATUS: planned, nothing built yet.** Note exists so the reasoning isn't lost. Created 2026-08-21.
+[![Hex.pm](https://img.shields.io/hexpm/v/ply.svg)](https://hex.pm/packages/ply)
+[![Docs](https://img.shields.io/badge/hex-docs-blue.svg)](https://hexdocs.pm/ply)
 
-Reader and writer for the **PLY** (Stanford Polygon) format in pure Elixir — ASCII and binary, little- and big-endian.
+Reader and writer for the **PLY** (Stanford Polygon) 3D format in Elixir.
+ASCII and binary, both byte orders, with lazy streaming for files too large
+to hold in memory.
+
+**No runtime dependencies.** PLY parsing is binary pattern matching and
+integer arithmetic; anything this pulled in would be a liability for your
+project rather than a convenience.
+
+```elixir
+def deps do
+  [{:ply, "~> 0.1"}]
+end
+```
 
 ## Why this exists
 
-**hex.pm has nothing.** Verified 2026-08-21: zero packages for PLY, point clouds, or splats; the name `ply` is free (the hits on a `ply` search are `aplyid`, `plymio_*`, an email-reply parser — all unrelated).
+PLY is small, old, well-specified, and still everywhere — 3D scanning, 3D
+printing, research datasets, and the output format of Gaussian-splat
+training. There was no Elixir library for it.
 
-PLY is small, old, well-specified, and still everywhere: 3D scanning, 3D printing, research datasets, and — the reason it surfaced here — **Gaussian splat training output**.
+## Usage
 
-## Build this first, and build it properly
+PLY spans two workloads that want opposite handling, so the API splits along
+that line rather than pretending one call fits both.
 
-`splat_tools`'s `inspect_ply/1` **is this package's core.** Rather than burying PLY parsing inside a splat-specific tool, build it here and have [`splat_tools`](../splat_tools/) depend on it. That makes this the foundation package of the set, and it's the recommended starting point for the whole effort — small, closed surface, finishable, and needed regardless.
+| Function | Use for |
+|---|---|
+| `Ply.info/1` | Header only — cheap and safe on any file, any size |
+| `Ply.read/2` | Everything, as maps — meshes and ordinary files |
+| `Ply.stream!/3` | One element, lazily — files too large to hold |
+| `Ply.columns!/3` | Packed binaries per property — large numeric data |
+| `Ply.write/4` | Write a header plus rows |
 
-## The one design decision that matters: two very different file sizes
-
-- **Ordinary PLY** (a mesh, a printed model, a small scan) — kilobytes to a few MB. Parse it fully into memory; no problem.
-- **Gaussian splat PLY** — **62 float32 per vertex = 248 bytes/splat**, so 1 GB ≈ 4.2M splats ≈ **260 million float extractions**. Never parse this eagerly.
-
-So the API must offer both:
+### Inspect a file without reading it
 
 ```elixir
-Ply.info(path)          # header only — element counts, property names/types. Cheap, always safe.
-Ply.read(path)          # full parse. Fine for normal files.
-Ply.stream(path)        # lazy per-element stream for large files.
-Ply.write(path, data, format: :binary_little_endian)
+{:ok, header} = Ply.info("model.ply")
+
+header.format                          #=> :binary_little_endian
+Enum.map(header.elements, & &1.name)   #=> ["vertex", "face"]
+header.data_offset                     #=> 269
 ```
 
-`Ply.info/1` is the piece `splat_tools` needs as its admission gate: read the ASCII header (terminated by `end_header\n`), confirm `format binary_little_endian`, check for `f_dc_0`/`opacity`/`scale_0`/`rot_0`, count `f_rest_*` to derive SH bands, read `element vertex N`.
+At most 1 MiB is read regardless of file size.
 
-## Pure Elixir or a Rust NIF?
+### Read a mesh
 
-**The quorum split on this** (2026-08-21): two panelists wanted Rust NIFs for the heavy paths, one argued binary pattern matching is a natural BEAM fit.
+```elixir
+{:ok, ply} = Ply.read("cube.ply")
 
-**Position: pure Elixir, and benchmark before reaching for a NIF.** Fixed-width binary records are precisely what BEAM binary pattern matching is good at, and normal PLY files are small. The genuinely huge files are splat PLYs — and the answer there is *don't parse the body at all* (stream it, or let `splat-transform` handle it), not "parse it faster in Rust." Adding `rustler` would cost every user a toolchain for a case the design should avoid. Revisit only with a benchmark that shows a real user hitting a real wall.
+hd(ply["vertex"])   #=> %{"x" => 0.0, "y" => 0.0, "z" => 0.0, "red" => 255, ...}
+hd(ply["face"])     #=> %{"vertex_indices" => [0, 1, 2, 3]}
+```
 
-## Scope
+Pass `only: ["vertex"]` to skip elements you do not need.
 
-**In:** header parse, full read, lazy stream, write, ASCII + binary LE/BE, standard property types, comments/obj_info preserved.
-**Out:** mesh operations (that's a different package), splat-specific semantics (→ `splat_tools`), format conversion (→ `gltf` / `point_cloud`).
+### Stream a large file
 
-## Context
+```elixir
+"capture.ply"
+|> Ply.stream!("vertex")
+|> Stream.reject(&(&1["opacity"] == :nan))
+|> Enum.count()
+```
 
-Quorum rank 4/8 — real gap, unanimous. Vault: [[Hex Package Ideas]], [[Understanding Gaussian Splats]] (§7b explains the 62-float layout).
+### Extract packed columns
+
+For large numeric elements, decoding millions of boxed floats is the wrong
+move. `columns!/3` returns raw bytes per property, ready to hand to `Nx`
+without a copy:
+
+```elixir
+columns = Ply.columns!("capture.ply", "vertex")
+
+byte_size(columns["x"])            #=> 4 bytes × vertex count
+Nx.from_binary(columns["x"], :f32) # zero-copy
+```
+
+Output is little-endian regardless of the source file's byte order, so you
+get one predictable layout. Big-endian inputs are byte-swapped on the way out.
+
+### Write a file
+
+PLY requires element counts and a property schema up front, so writing takes
+an explicit header — map key order is not a schema.
+
+```elixir
+header =
+  Ply.Header.build(:binary_little_endian, [
+    Ply.Element.new("vertex", 2, [
+      Ply.Property.scalar("x", :float32),
+      Ply.Property.scalar("y", :float32)
+    ])
+  ])
+
+Ply.write("out.ply", header, %{
+  "vertex" => [%{"x" => 1.0, "y" => 2.0}, %{"x" => 3.0, "y" => 4.0}]
+})
+```
+
+Rows may be any Enumerable, so large writes can stream.
+
+## Things worth knowing
+
+**Non-finite floats decode to atoms.** BEAM floats cannot represent IEEE NaN
+or infinity — a bit-syntax match against a NaN pattern raises `MatchError`
+rather than producing a value. Since real Gaussian-splat exports contain NaN,
+those decode to `:nan`, `:infinity`, and `:neg_infinity` instead of crashing.
+Numeric code should expect them.
+
+**Property names stay strings.** They come from the file and are arbitrary,
+so converting them to atoms would let an untrusted file exhaust the VM's atom
+table.
+
+**Type aliases are accepted.** The specification defines eight scalar types
+under C names (`char`, `uchar`, `float`, `double`, …). Real tools also emit
+explicit-width aliases (`int8`, `uint8`, `float32`, …), which are not in the
+spec. Both are accepted and normalised; `char` is a **signed byte**, not a
+character.
+
+**Reaching a late element is not free.** PLY has no offset table, so reaching
+element *N* means walking everything before it. That is arithmetic for binary
+files whose preceding elements are all fixed width, and a full decode
+otherwise — including for every ASCII file, where a "fixed-width" schema
+still occupies a variable number of bytes because its values are text.
+
+**Errors carry a location.** `{:error, %Ply.Error{}}` records the byte offset,
+element, row, and property, because "malformed float" is not an actionable
+report on a gigabyte file. Bang variants raise instead. `stream!/3` raises
+*during enumeration* — a lazy stream cannot hand back an error tuple once it
+has started producing rows.
+
+## Development
+
+```bash
+mix deps.get
+mix test
+mix test --cover
+mix precommit    # compile --warnings-as-errors, deps check, hex.audit,
+                 # format, credo --strict, dialyzer, test
+```
+
+Test fixtures are hand-specified rather than round-tripped through this
+library's own writer — a fixture produced by the code under test proves
+nothing. Regenerate with `mix run test/support/fixture_generator.exs`.
+
+## License
+
+MIT

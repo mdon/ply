@@ -58,7 +58,9 @@ defmodule Ply.MixProject do
         # tasks aren't resolvable via Mix.Task.run inside an alias.
         "cmd mix hex.audit",
         "quality.ci",
-        "test"
+        # Also via `cmd`: `mix test` inside an alias would inherit the dev
+        # environment and refuse to run.
+        "cmd mix test"
       ]
     ]
   end
