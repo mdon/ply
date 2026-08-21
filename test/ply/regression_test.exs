@@ -1,0 +1,446 @@
+defmodule Ply.RegressionTest do
+  @moduledoc """
+  One test per defect found in review, so none of them can return silently.
+
+  Each block names the failure mode rather than the fix, because a future
+  refactor will re-introduce the failure long before it re-introduces the
+  code.
+  """
+
+  use ExUnit.Case, async: true
+
+  alias Ply.{Element, Fixtures, Header, Property}
+
+  describe "source disambiguation" do
+    # A path is a binary and so is a file's contents, so sniffing for the PLY
+    # magic number to tell them apart routed every path beginning with "ply"
+    # — plymouth.ply, plydir/a.ply — into "parse this path as a file".
+    @tag :tmp_dir
+    test "a path beginning with the magic number is still a path", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "plymouth.ply")
+      File.cp!(Fixtures.path("ascii_cube.ply"), path)
+
+      assert {:ok, header} = Ply.info(path)
+      assert length(header.elements) == 2
+    end
+
+    test "in-memory contents must be tagged" do
+      contents = Fixtures.read("ascii_cube.ply")
+      assert {:ok, _} = Ply.info({:binary, contents})
+    end
+
+    test "a missing file reports an IO error, not a malformed-PLY error" do
+      # Callers matching :not_ply to skip non-PLY inputs would otherwise
+      # silently skip unreadable ones too.
+      assert {:error, %{kind: :io_error, detail: detail}} = Ply.info("does/not/exist.ply")
+      assert detail =~ "does/not/exist.ply"
+    end
+  end
+
+  describe "header terminators" do
+    # A lone CR followed by a body whose first byte is 0x0A is byte-identical
+    # to a CRLF terminator. Reading each line in isolation consumed the first
+    # data byte, shifting every binary field by one.
+    test "a lone-CR header followed by a 0x0A data byte keeps the right offset" do
+      header_text =
+        Enum.join(
+          [
+            "ply",
+            "format binary_little_endian 1.0",
+            "element vertex 1",
+            "property uchar a",
+            "property uchar b",
+            "property uchar c",
+            "property uchar d",
+            "end_header"
+          ],
+          "\r"
+        ) <> "\r"
+
+      source = header_text <> <<0x0A, 0x01, 0x02, 0x03>>
+
+      assert {:ok, parsed} = Header.parse(source)
+      assert parsed.data_offset == byte_size(header_text)
+
+      assert {:ok, ply} = Ply.read({:binary, source})
+      assert ply.elements["vertex"] == [%{"a" => 0x0A, "b" => 1, "c" => 2, "d" => 3}]
+    end
+
+    test "all three terminator styles round-trip" do
+      for terminator <- ["\n", "\r\n", "\r"] do
+        source =
+          Enum.join(
+            ["ply", "format ascii 1.0", "element vertex 1", "property float x", "end_header"],
+            terminator
+          ) <> terminator <> "1.5" <> terminator
+
+        assert {:ok, ply} = Ply.read({:binary, source})
+        assert ply.elements["vertex"] == [%{"x" => 1.5}], "terminator #{inspect(terminator)}"
+      end
+    end
+  end
+
+  describe "header validation" do
+    test "duplicate property names are rejected rather than collapsed" do
+      # Two `property float x` decoded into one map key, silently dropping the
+      # first value while the record size stayed correct.
+      source = """
+      ply
+      format ascii 1.0
+      element vertex 1
+      property float x
+      property float x
+      end_header
+      1.0 2.0
+      """
+
+      assert {:error, %{kind: :bad_header, detail: "duplicate property name"}} =
+               Header.parse(source)
+    end
+
+    test "duplicate element names are rejected" do
+      source = """
+      ply
+      format ascii 1.0
+      element v 1
+      property float x
+      element v 1
+      property float y
+      end_header
+      1.0
+      2.0
+      """
+
+      assert {:error, %{kind: :bad_header, detail: "duplicate element name"}} =
+               Header.parse(source)
+    end
+
+    test "text after end_header is rejected" do
+      assert {:error, %{kind: :bad_header}} =
+               Header.parse("ply\nformat ascii 1.0\nend_header AND MORE\n")
+    end
+
+    test "comments before the format line are accepted" do
+      assert {:ok, header} = Header.parse("ply\ncomment early\nformat ascii 1.0\nend_header\n")
+      assert header.comments == [{:comment, "early"}]
+    end
+
+    test "element_offset reports :error for an unknown element" do
+      {:ok, header} = Header.parse(Fixtures.read("ascii_cube.ply"))
+      assert Header.element_offset(header, "nope") == :error
+    end
+
+    test "build/3 accepts bare-string comments" do
+      rendered =
+        :ascii
+        |> Header.build([], comments: ["plain string"])
+        |> Header.to_iodata()
+        |> IO.iodata_to_binary()
+
+      assert rendered =~ "comment plain string"
+    end
+
+    # Header strings are slices of the source; a sub-binary keeps its whole
+    # parent alive, so a short comment could pin a gigabyte read.
+    test "header strings do not retain the source binary" do
+      padding = String.duplicate("x", 400_000)
+
+      source =
+        "ply\nformat ascii 1.0\ncomment a reasonably long comment here\nelement v 0\n" <>
+          "property float x\nend_header\n" <> padding
+
+      {:ok, header} = Header.parse(source)
+      {_kind, text} = hd(header.comments)
+
+      assert :binary.referenced_byte_size(text) == byte_size(text)
+    end
+  end
+
+  describe "decoder guards" do
+    # `needed = count * value_size` ran before the integer check, so a list
+    # whose count type is a float and decodes to :nan raised ArithmeticError
+    # out of a function specced to return an error tuple.
+    test "a non-finite list count returns an error instead of raising" do
+      header =
+        "ply\nformat binary_little_endian 1.0\nelement f 1\nproperty list float int i\nend_header\n"
+
+      nan = <<0x7F, 0xC0, 0x00, 0x00>>
+      source = header <> :binary.copy(nan) <> <<0, 0, 0, 0>>
+
+      assert {:error, %{kind: :invalid_list_count}} = Ply.read({:binary, source})
+    end
+
+    test "a negative ASCII list count is rejected" do
+      # Without the guard the countdown never reaches zero and the row
+      # consumes the rest of the file.
+      source = """
+      ply
+      format ascii 1.0
+      element face 1
+      property list int int i
+      end_header
+      -1 0 1 2
+      """
+
+      assert {:error, %{kind: :invalid_list_count}} = Ply.read({:binary, source})
+    end
+
+    # Layout-driven parsing consumed values across line boundaries, so one
+    # extra value shifted every subsequent row without any error.
+    test "extra values on an ASCII row are an error, not a silent shift" do
+      source = """
+      ply
+      format ascii 1.0
+      element vertex 2
+      property float x
+      property float y
+      end_header
+      1.0 2.0 99.0
+      3.0 4.0
+      """
+
+      assert {:error, %{kind: :bad_value, row: 0, detail: detail}} = Ply.read({:binary, source})
+      assert detail =~ "extra"
+    end
+
+    test "data past the last declared element is reported" do
+      source = """
+      ply
+      format ascii 1.0
+      element vertex 1
+      property float x
+      end_header
+      1.0
+      2.0
+      3.0
+      """
+
+      assert {:error, %{kind: :trailing_data}} = Ply.read({:binary, source})
+    end
+
+    test "a truncated fixed-width predecessor returns an error, not ArgumentError" do
+      source =
+        "ply\nformat binary_little_endian 1.0\nelement a 100\nproperty float x\n" <>
+          "element b 1\nproperty float y\nend_header\n" <> <<0, 0, 0, 0>>
+
+      assert {:error, %{kind: :truncated}} = Ply.columns({:binary, source}, "b")
+    end
+  end
+
+  describe "cross-format value agreement" do
+    # ASCII was parsed at float64 precision, so "0.1" decoded to 0.1 while the
+    # same value stored as binary float32 decoded to 0.10000000149011612.
+    test "float32 decodes identically from ASCII and from binary" do
+      ascii = "ply\nformat ascii 1.0\nelement v 1\nproperty float x\nend_header\n0.1\n"
+
+      binary =
+        "ply\nformat binary_little_endian 1.0\nelement v 1\nproperty float x\nend_header\n" <>
+          <<0.1::little-float-32>>
+
+      assert Ply.read!({:binary, ascii}).elements["v"] ==
+               Ply.read!({:binary, binary}).elements["v"]
+    end
+
+    test "float64 keeps full precision" do
+      source = "ply\nformat ascii 1.0\nelement v 1\nproperty double x\nend_header\n0.1\n"
+      assert [%{"x" => 0.1}] = Ply.read!({:binary, source}).elements["v"]
+    end
+  end
+
+  describe "writer validation" do
+    setup do
+      %{
+        uchar:
+          Header.build(:binary_little_endian, [
+            Element.new("v", 1, [Property.scalar("c", :uint8)])
+          ]),
+        float:
+          Header.build(:binary_little_endian, [
+            Element.new("v", 1, [Property.scalar("x", :float32)])
+          ]),
+        list:
+          Header.build(:binary_little_endian, [
+            Element.new("f", 1, [Property.list("i", :uint8, :int32)])
+          ])
+      }
+    end
+
+    @tag :tmp_dir
+    test "an out-of-range integer is rejected, not truncated", %{tmp_dir: tmp_dir, uchar: header} do
+      # 300 written as uchar silently became 44.
+      path = Path.join(tmp_dir, "range.ply")
+
+      assert {:error, %{kind: :bad_value, property: "c", detail: detail}} =
+               Ply.write(path, header, %{"v" => [%{"c" => 300}]})
+
+      assert detail =~ "0..255"
+    end
+
+    @tag :tmp_dir
+    test "a float too large for float32 is rejected", %{tmp_dir: tmp_dir, float: header} do
+      # 1.0e40 silently became :infinity on the way back in.
+      path = Path.join(tmp_dir, "overflow.ply")
+
+      assert {:error, %{kind: :bad_value, detail: detail}} =
+               Ply.write(path, header, %{"v" => [%{"x" => 1.0e40}]})
+
+      assert detail =~ "overflow"
+    end
+
+    @tag :tmp_dir
+    test "a non-integer for an integer property is rejected, not raised", %{
+      tmp_dir: tmp_dir,
+      uchar: header
+    } do
+      # This escaped as a raw ArgumentError from the bit-syntax construction.
+      path = Path.join(tmp_dir, "type.ply")
+
+      assert {:error, %{kind: :bad_value}} = Ply.write(path, header, %{"v" => [%{"c" => 1.5}]})
+    end
+
+    # The worst defect found: 256 items with a uchar count wrote a length of
+    # zero, and the reader then returned an empty list with no error at all —
+    # total data loss that round-tripped cleanly through this library.
+    @tag :tmp_dir
+    test "a list too long for its count type is rejected", %{tmp_dir: tmp_dir, list: header} do
+      path = Path.join(tmp_dir, "list.ply")
+
+      assert {:error, %{kind: :bad_value, detail: detail}} =
+               Ply.write(path, header, %{"f" => [%{"i" => Enum.to_list(1..256)}]})
+
+      assert detail =~ "count type"
+    end
+
+    @tag :tmp_dir
+    test "255 items still fit a uchar count", %{tmp_dir: tmp_dir, list: header} do
+      path = Path.join(tmp_dir, "list255.ply")
+      values = Enum.to_list(1..255)
+
+      assert :ok = Ply.write(path, header, %{"f" => [%{"i" => values}]})
+      assert Ply.read!(path).elements["f"] == [%{"i" => values}]
+    end
+
+    @tag :tmp_dir
+    test "an out-of-range value inside a list is rejected", %{tmp_dir: tmp_dir} do
+      header =
+        Header.build(:binary_little_endian, [
+          Element.new("f", 1, [Property.list("i", :uint8, :uint8)])
+        ])
+
+      path = Path.join(tmp_dir, "listvals.ply")
+
+      assert {:error, %{kind: :bad_value}} =
+               Ply.write(path, header, %{"f" => [%{"i" => [1, 999]}]})
+    end
+
+    # A failure part-way through used to leave a truncated file whose header
+    # lied — and destroyed whatever was already at that path.
+    @tag :tmp_dir
+    test "a failed write leaves the existing file untouched", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "precious.ply")
+      File.write!(path, "PRECIOUS")
+
+      header = Header.build(:ascii, [Element.new("v", 3, [Property.scalar("x", :float32)])])
+
+      assert {:error, _} = Ply.write(path, header, %{"v" => [%{"x" => 1.0}]})
+      assert File.read!(path) == "PRECIOUS"
+    end
+
+    @tag :tmp_dir
+    test "a failed write leaves no temporary files behind", %{tmp_dir: tmp_dir} do
+      header = Header.build(:ascii, [Element.new("v", 3, [Property.scalar("x", :float32)])])
+
+      assert {:error, _} = Ply.write(Path.join(tmp_dir, "out.ply"), header, %{"v" => []})
+      assert File.ls!(tmp_dir) == []
+    end
+
+    # Writing consumed the enumerable to its end before comparing counts, so
+    # an unbounded stream filled the disk.
+    @tag :tmp_dir
+    test "an infinite enumerable stops at the declared count", %{tmp_dir: tmp_dir, float: header} do
+      path = Path.join(tmp_dir, "infinite.ply")
+
+      assert {:error, %{kind: :count_mismatch}} =
+               Ply.write(path, header, %{"v" => Stream.cycle([%{"x" => 1.0}])})
+    end
+  end
+
+  describe "streaming" do
+    # `stream!/3` read the whole file up front while the docs promised the
+    # opposite. A file whose later rows are corrupt proves laziness: an eager
+    # implementation raises before yielding anything.
+    @tag :tmp_dir
+    test "rows are decoded lazily, not read eagerly", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "corrupt_tail.ply")
+
+      good = for i <- 1..64, into: <<>>, do: <<i * 1.0::little-float-32>>
+
+      header =
+        "ply\nformat binary_little_endian 1.0\nelement v 128\nproperty float x\nend_header\n"
+
+      # Declares 128 rows, supplies 64 — the tail is missing entirely.
+      File.write!(path, header <> good)
+
+      assert path |> Ply.stream!("v", chunk_size: 1) |> Enum.take(1) == [%{"x" => 1.0}]
+      assert_raise Ply.Error, fn -> path |> Ply.stream!("v", chunk_size: 1) |> Enum.to_list() end
+    end
+
+    test "row numbers stay absolute across chunk boundaries" do
+      # Row indices restarted at 0 for every chunk, so an error in row 900
+      # was reported as row 0.
+      source =
+        "ply\nformat binary_little_endian 1.0\nelement v 8\nproperty float x\nend_header\n" <>
+          for i <- 1..5, into: <<>>, do: <<i * 1.0::little-float-32>>
+
+      error =
+        assert_raise Ply.Error, fn ->
+          {:binary, source} |> Ply.stream!("v", chunk_size: 1) |> Enum.to_list()
+        end
+
+      assert error.row == 5
+    end
+
+    test "chunk_size must be a positive integer" do
+      # `chunk_size: 0` made `take` zero, so `remaining` never decreased.
+      for bad <- [0, -1, 1.5, nil] do
+        assert_raise ArgumentError, fn ->
+          Fixtures.path("ascii_cube.ply") |> Ply.stream!("vertex", chunk_size: bad)
+        end
+      end
+    end
+
+    test "streaming agrees with reading for every fixture and format" do
+      for fixture <- ~w(ascii_cube.ply binary_le_cube.ply binary_be_cube.ply splat_sh0.ply),
+          element <- ["vertex"] do
+        read = Ply.read!(Fixtures.path(fixture)).elements[element]
+        streamed = Fixtures.path(fixture) |> Ply.stream!(element) |> Enum.to_list()
+
+        assert read == streamed, "#{fixture}/#{element}"
+      end
+    end
+  end
+
+  describe ":only" do
+    test "an unknown element name is an error rather than an empty result" do
+      assert {:error, %{kind: :no_such_element, element: "vertx"}} =
+               Ply.read(Fixtures.path("ascii_cube.ply"), only: ["vertx"])
+    end
+
+    test "unwanted elements are skipped without being built" do
+      assert {:ok, ply} = Ply.read(Fixtures.path("ascii_cube.ply"), only: ["face"])
+      assert Map.keys(ply.elements) == ["face"]
+    end
+  end
+
+  describe "non-finite comparison hazard" do
+    # Term ordering puts every number below every atom, so `:nan > 0.5` is
+    # true and a naive filter keeps exactly the rows it meant to drop.
+    test "finite?/1 exists because comparisons silently mislead" do
+      assert :nan > 0.5
+      refute Ply.finite?(:nan)
+      refute Ply.finite?(:infinity)
+      assert Ply.finite?(0.5)
+      assert Ply.finite?(1)
+    end
+  end
+end

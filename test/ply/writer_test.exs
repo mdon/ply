@@ -28,7 +28,7 @@ defmodule Ply.WriterTest do
 
         assert :ok = Ply.write(path, vertex_header(format), %{"vertex" => rows})
         assert {:ok, reread} = Ply.read(path)
-        assert reread["vertex"] == rows, "#{format} did not round-trip"
+        assert reread.elements["vertex"] == rows, "#{format} did not round-trip"
       end
     end
 
@@ -41,7 +41,7 @@ defmodule Ply.WriterTest do
 
         assert :ok = Ply.write(path, face_header(format), %{"face" => rows})
         assert {:ok, reread} = Ply.read(path)
-        assert reread["face"] == rows, "#{format} did not round-trip lists"
+        assert reread.elements["face"] == rows, "#{format} did not round-trip lists"
       end
     end
 
@@ -52,7 +52,7 @@ defmodule Ply.WriterTest do
 
       assert :ok = Ply.write(path, face_header(:binary_little_endian, 1), %{"face" => rows})
       assert {:ok, reread} = Ply.read(path)
-      assert reread["face"] == rows
+      assert reread.elements["face"] == rows
     end
 
     @tag :tmp_dir
@@ -61,7 +61,7 @@ defmodule Ply.WriterTest do
 
       assert :ok = Ply.write(path, vertex_header(:ascii, 0), %{"vertex" => []})
       assert {:ok, reread} = Ply.read(path)
-      assert reread["vertex"] == []
+      assert reread.elements["vertex"] == []
     end
 
     @tag :tmp_dir
@@ -114,7 +114,7 @@ defmodule Ply.WriterTest do
       path = Path.join(tmp_dir, "too_many.ply")
       rows = List.duplicate(%{"x" => 1.0, "flag" => 1}, 5)
 
-      assert {:error, %{kind: :truncated}} =
+      assert {:error, %{kind: :count_mismatch}} =
                Ply.write(path, vertex_header(:binary_little_endian, 2), %{"vertex" => rows})
     end
 
@@ -122,7 +122,7 @@ defmodule Ply.WriterTest do
     test "treats a missing element as zero rows supplied", %{tmp_dir: tmp_dir} do
       path = Path.join(tmp_dir, "absent.ply")
 
-      assert {:error, %{kind: :truncated, element: "vertex"}} =
+      assert {:error, %{kind: :count_mismatch, element: "vertex"}} =
                Ply.write(path, vertex_header(:ascii, 2), %{})
     end
 
@@ -140,7 +140,7 @@ defmodule Ply.WriterTest do
     test "read/2 accepts file contents directly" do
       contents = Fixtures.read("ascii_cube.ply")
 
-      assert {:ok, from_binary} = Ply.read(contents)
+      assert {:ok, from_binary} = Ply.read({:binary, contents})
       assert {:ok, from_path} = Ply.read(Fixtures.path("ascii_cube.ply"))
       assert from_binary == from_path
     end
@@ -148,13 +148,13 @@ defmodule Ply.WriterTest do
     test "stream!/3 accepts file contents directly" do
       contents = Fixtures.read("binary_le_cube.ply")
 
-      assert contents |> Ply.stream!("vertex") |> Enum.count() == 8
+      assert {:binary, contents} |> Ply.stream!("vertex") |> Enum.count() == 8
     end
 
     test "columns/3 accepts file contents directly" do
       contents = Fixtures.read("splat_sh0.ply")
 
-      assert {:ok, columns} = Ply.columns(contents, "vertex")
+      assert {:ok, columns} = Ply.columns({:binary, contents}, "vertex")
       assert byte_size(columns["x"]) == 16
     end
   end

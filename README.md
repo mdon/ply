@@ -53,8 +53,9 @@ At most 1 MiB is read regardless of file size.
 ```elixir
 {:ok, ply} = Ply.read("cube.ply")
 
-hd(ply["vertex"])   #=> %{"x" => 0.0, "y" => 0.0, "z" => 0.0, "red" => 255, ...}
-hd(ply["face"])     #=> %{"vertex_indices" => [0, 1, 2, 3]}
+hd(ply.elements["vertex"])   #=> %{"x" => 0.0, "y" => 0.0, "z" => 0.0, "red" => 255, ...}
+hd(ply.elements["face"])     #=> %{"vertex_indices" => [0, 1, 2, 3]}
+ply.header.format            #=> :ascii
 ```
 
 Pass `only: ["vertex"]` to skip elements you do not need.
@@ -64,7 +65,7 @@ Pass `only: ["vertex"]` to skip elements you do not need.
 ```elixir
 "capture.ply"
 |> Ply.stream!("vertex")
-|> Stream.reject(&(&1["opacity"] == :nan))
+|> Stream.filter(&Ply.finite?(&1["opacity"]))
 |> Enum.count()
 ```
 
@@ -105,13 +106,35 @@ Ply.write("out.ply", header, %{
 
 Rows may be any Enumerable, so large writes can stream.
 
+### Sources
+
+A plain string is **always a filesystem path**. To read bytes you already
+hold, wrap them:
+
+```elixir
+Ply.info("model.ply")           # reads the file
+Ply.info({:binary, contents})   # reads what you pass
+```
+
+PLY files begin with the letters `ply` and so do plenty of paths
+(`plymouth.ply`), so guessing between the two opens the wrong thing.
+
 ## Things worth knowing
 
 **Non-finite floats decode to atoms.** BEAM floats cannot represent IEEE NaN
 or infinity — a bit-syntax match against a NaN pattern raises `MatchError`
 rather than producing a value. Since real Gaussian-splat exports contain NaN,
 those decode to `:nan`, `:infinity`, and `:neg_infinity` instead of crashing.
-Numeric code should expect them.
+
+Comparisons will mislead you here: BEAM term ordering puts every number below
+every atom, so `:nan > 0.5` is `true` and a naive filter keeps exactly the
+rows it meant to drop. Use `Ply.finite?/1`.
+
+**Writes are validated and atomic.** Values are range-checked before encoding,
+because binary encoding silently truncates — `300` as `uchar` becomes `44`,
+and a 256-item list with a `uchar` count writes a length of zero that reads
+back as an empty list. Output is written to a temporary file and renamed into
+place, so a rejected write leaves any existing file untouched.
 
 **Property names stay strings.** They come from the file and are arbitrary,
 so converting them to atoms would let an untrusted file exhaust the VM's atom
@@ -128,6 +151,11 @@ element *N* means walking everything before it. That is arithmetic for binary
 files whose preceding elements are all fixed width, and a full decode
 otherwise — including for every ASCII file, where a "fixed-width" schema
 still occupies a variable number of bytes because its values are text.
+
+`stream!/3` reads incrementally only when it can compute where the element
+starts *and* the rows have a fixed size — the common case for a large capture.
+ASCII bodies and variable-width elements are read in full first, because
+neither can be seeked.
 
 **Errors carry a location.** `{:error, %Ply.Error{}}` records the byte offset,
 element, row, and property, because "malformed float" is not an actionable

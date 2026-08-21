@@ -4,26 +4,34 @@ defmodule Ply.Header do
 
   ## Line endings are the format's sharpest edge
 
-  The header is text, the body may be binary, and the boundary between
-  them is a line terminator. Files in the wild end header lines with LF,
-  CRLF, or (rarely) a lone CR. Locating the end of the header by counting
-  lines, or by searching for `"end_header\\n"`, leaves a stray `\\r` in
-  front of the body on CRLF files — which shifts **every** binary field by
-  one byte and produces plausible-looking garbage rather than an error.
+  The header is text, the body may be binary, and the boundary between them
+  is a line terminator. Files in the wild end header lines with LF, CRLF, or
+  (rarely) a lone CR. Locating the end of the header by counting lines, or by
+  searching for `"end_header\\n"`, leaves a stray `\\r` in front of the body on
+  CRLF files — which shifts **every** binary field by one byte and produces
+  plausible-looking garbage rather than an error.
 
-  This parser therefore tracks the exact byte length of each terminator it
-  consumes and reports `data_offset` as an absolute byte position. That
-  offset is part of the public struct on purpose: it is the escape hatch
-  for reading the body yourself with `:file.pread/3` when this library's
-  API does not fit.
+  There is one genuinely ambiguous case: a header terminated by a lone CR
+  whose body's first byte happens to be `0x0A`. Those two bytes are
+  indistinguishable from a CRLF terminator when read in isolation. The parser
+  resolves it by remembering the terminator style the file has used so far —
+  a file that has been ending lines with a lone CR keeps doing so — rather
+  than guessing per line.
+
+  `data_offset` is an absolute byte position and part of the public struct on
+  purpose: it is the escape hatch for reading the body yourself with
+  `:file.pread/3` when this library's API does not fit.
 
   ## Comments
 
-  `comment` and `obj_info` lines may appear anywhere in the header,
-  including between property declarations, and tools do use them to carry
-  metadata. They are preserved in `:comments` in the order encountered,
-  tagged by kind. Their position *relative to elements* is not preserved.
+  `comment` and `obj_info` lines may appear anywhere in the header, including
+  before the format line and between property declarations, and tools do use
+  them to carry metadata. They are preserved in `:comments` in the order
+  encountered, tagged by kind. Their position *relative to elements* is not
+  preserved.
   """
+
+  require Logger
 
   alias Ply.{Element, Error, Property, Types}
 
@@ -43,12 +51,16 @@ defmodule Ply.Header do
         }
 
   @magic "ply"
+  @supported_version "1.0"
 
   @doc """
   Builds a header for writing.
 
-  `data_offset` is set to `0` — it describes where data begins in a file
-  being *read*, and is computed by the writer for a file being written.
+  `data_offset` is set to `0` — it describes where data begins in a file being
+  *read*, and is computed by the writer for a file being written.
+
+  Comments may be given as `{:comment, text}` / `{:obj_info, text}` tuples or
+  as bare strings, which are treated as comments.
 
       iex> header = Ply.Header.build(:ascii, [
       ...>   Ply.Element.new("vertex", 1, [Ply.Property.scalar("x", :float32)])
@@ -60,12 +72,17 @@ defmodule Ply.Header do
   def build(format, elements, opts \\ []) do
     %__MODULE__{
       format: format,
-      version: Keyword.get(opts, :version, "1.0"),
+      version: Keyword.get(opts, :version, @supported_version),
       elements: elements,
-      comments: Keyword.get(opts, :comments, []),
+      comments: opts |> Keyword.get(:comments, []) |> Enum.map(&normalize_comment/1),
       data_offset: 0
     }
   end
+
+  defp normalize_comment({kind, text}) when kind in [:comment, :obj_info] and is_binary(text),
+    do: {kind, text}
+
+  defp normalize_comment(text) when is_binary(text), do: {:comment, text}
 
   @doc """
   Parses a PLY header from the start of a binary.
@@ -75,9 +92,8 @@ defmodule Ply.Header do
   """
   @spec parse(binary()) :: {:ok, t()} | {:error, Error.t()}
   def parse(binary) when is_binary(binary) do
-    with {:ok, rest, offset} <- parse_magic(binary),
-         {:ok, format, version, rest, offset} <- parse_format(rest, offset) do
-      parse_body(rest, offset, %{format: format, version: version, elements: [], comments: []})
+    with {:ok, rest, offset, style} <- parse_magic(binary) do
+      parse_preamble(rest, offset, style, [])
     end
   end
 
@@ -112,25 +128,28 @@ defmodule Ply.Header do
   @doc """
   Byte offset of an element's data, relative to the start of the file.
 
-  Returns `:variable` when the position cannot be computed arithmetically
-  and the preceding data has to be read instead. That happens when any
-  preceding element has variable-width rows — and **always for ASCII
-  files**, where a "fixed-width" record still occupies a variable number
+  Returns `:variable` when the position cannot be computed arithmetically and
+  the preceding data has to be read instead. That happens when any preceding
+  element has variable-width rows — and **always for ASCII files** past the
+  first element, where a "fixed-width" record still occupies a variable number
   of bytes because its values are text of unpredictable length.
+
+  Returns `:error` for an element the header does not declare.
   """
   @spec element_offset(t(), String.t()) :: {:ok, non_neg_integer()} | :variable | :error
-  def element_offset(%__MODULE__{format: :ascii} = header, name) do
-    # Byte arithmetic is meaningless over text values.
+  def element_offset(%__MODULE__{} = header, name) do
     case element(header, name) do
-      {:ok, _} ->
-        if hd(header.elements).name == name, do: {:ok, header.data_offset}, else: :variable
-
-      :error ->
-        :error
+      :error -> :error
+      {:ok, _} -> known_element_offset(header, name)
     end
   end
 
-  def element_offset(%__MODULE__{} = header, name) do
+  defp known_element_offset(%__MODULE__{format: :ascii} = header, name) do
+    # Byte arithmetic is meaningless over text values.
+    if hd(header.elements).name == name, do: {:ok, header.data_offset}, else: :variable
+  end
+
+  defp known_element_offset(header, name) do
     Enum.reduce_while(header.elements, {:ok, header.data_offset}, fn element, {:ok, offset} ->
       cond do
         element.name == name -> {:halt, {:ok, offset}}
@@ -138,10 +157,6 @@ defmodule Ply.Header do
         true -> {:cont, {:ok, offset + Element.byte_size(element)}}
       end
     end)
-    |> case do
-      {:ok, _} = ok -> if element(header, name) == :error, do: :error, else: ok
-      other -> other
-    end
   end
 
   @doc "Renders the header back to PLY text, including the trailing `end_header` line."
@@ -149,23 +164,27 @@ defmodule Ply.Header do
   def to_iodata(%__MODULE__{} = header) do
     lines =
       [@magic, "format #{header.format} #{header.version}"] ++
-        Enum.map(header.comments, fn
-          {:comment, text} -> "comment #{text}"
-          {:obj_info, text} -> "obj_info #{text}"
-        end) ++
+        Enum.map(header.comments, &comment_line/1) ++
         Enum.flat_map(header.elements, &Element.to_header_lines/1) ++
         ["end_header"]
 
     Enum.map(lines, &[&1, ?\n])
   end
 
+  defp comment_line(comment) do
+    case normalize_comment(comment) do
+      {:comment, text} -> "comment #{text}"
+      {:obj_info, text} -> "obj_info #{text}"
+    end
+  end
+
   # --- parsing ---------------------------------------------------------
 
   defp parse_magic(binary) do
-    case take_line(binary) do
-      {line, rest, consumed} ->
+    case take_line(binary, :unknown) do
+      {line, rest, consumed, style} ->
         if String.trim_trailing(line) == @magic do
-          {:ok, rest, consumed}
+          {:ok, rest, consumed, style}
         else
           {:error,
            Error.new(:not_ply, offset: 0, detail: "found #{inspect(String.slice(line, 0, 20))}")}
@@ -176,36 +195,58 @@ defmodule Ply.Header do
     end
   end
 
-  defp parse_format(binary, offset) do
-    case take_line(binary) do
-      {line, rest, consumed} ->
-        parse_format_line(line, rest, offset, consumed)
-
+  # The specification puts `format` on the second line, but exporters do emit
+  # comments ahead of it, so they are collected rather than rejected.
+  defp parse_preamble(binary, offset, style, comments) do
+    case take_line(binary, style) do
       :eof ->
         {:error,
          Error.new(:bad_header, offset: offset, detail: "header ended before the format line")}
+
+      {line, rest, consumed, style} ->
+        next_offset = offset + consumed
+
+        case String.split(String.trim(line), ~r/\s+/, trim: true) do
+          ["format", format, version] ->
+            start_body(format, version, rest, offset, next_offset, style, comments)
+
+          ["comment" | words] ->
+            parse_preamble(rest, next_offset, style, [comment(:comment, words, line) | comments])
+
+          ["obj_info" | words] ->
+            parse_preamble(rest, next_offset, style, [comment(:obj_info, words, line) | comments])
+
+          _ ->
+            {:error,
+             Error.new(:bad_header,
+               offset: offset,
+               detail: "expected a format line, got #{inspect(line)}"
+             )}
+        end
     end
   end
 
-  defp parse_format_line(line, rest, offset, consumed) do
-    case String.split(String.trim(line), ~r/\s+/, trim: true) do
-      ["format", format, version] ->
-        build_format(format, version, rest, offset, consumed)
-
-      _ ->
-        {:error,
-         Error.new(:bad_header,
-           offset: offset,
-           detail: "expected a format line, got #{inspect(line)}"
-         )}
-    end
-  end
-
-  defp build_format(format, version, rest, offset, consumed) do
+  defp start_body(format, version, rest, offset, next_offset, style, comments) do
     case decode_format(format) do
-      {:ok, format} -> {:ok, format, version, rest, offset + consumed}
-      :error -> {:error, Error.new(:unsupported_format, offset: offset, detail: format)}
+      {:ok, format} ->
+        warn_unknown_version(version)
+
+        acc = %{format: format, version: version, elements: [], comments: comments, style: style}
+        parse_body(rest, next_offset, acc)
+
+      :error ->
+        {:error, Error.new(:unsupported_format, offset: offset, detail: format)}
     end
+  end
+
+  # Every real file declares 1.0. A newer version is more likely a typo than a
+  # format this parser cannot read, so it is reported rather than rejected.
+  defp warn_unknown_version(@supported_version), do: :ok
+
+  defp warn_unknown_version(version) do
+    Logger.warning(
+      "PLY declares version #{inspect(version)}; parsing it as #{@supported_version}"
+    )
   end
 
   defp decode_format("ascii"), do: {:ok, :ascii}
@@ -214,42 +255,60 @@ defmodule Ply.Header do
   defp decode_format(_), do: :error
 
   defp parse_body(binary, offset, acc) do
-    case take_line(binary) do
+    case take_line(binary, acc.style) do
       :eof ->
         {:error,
          Error.new(:bad_header, offset: offset, detail: "header ended before \"end_header\"")}
 
-      {line, rest, consumed} ->
+      {line, rest, consumed, style} ->
         words = String.split(String.trim(line), ~r/\s+/, trim: true)
-        parse_directive(words, line, rest, offset, offset + consumed, acc)
+        parse_directive(words, line, rest, offset, offset + consumed, %{acc | style: style})
     end
   end
 
-  defp parse_directive(["end_header" | _], _line, _rest, _offset, next_offset, acc) do
-    {:ok,
-     %__MODULE__{
-       format: acc.format,
-       version: acc.version,
-       elements: acc.elements |> Enum.reverse() |> finalize_elements(),
-       comments: Enum.reverse(acc.comments),
-       data_offset: next_offset
-     }}
+  defp parse_directive(["end_header"], _line, _rest, _offset, next_offset, acc) do
+    finish(acc, next_offset)
+  end
+
+  # Trailing text on the terminator line means the file is not shaped the way
+  # this parser assumes, and the body would start at the wrong byte.
+  defp parse_directive(["end_header" | extra], _line, _rest, offset, _next, _acc) do
+    {:error,
+     Error.new(:bad_header,
+       offset: offset,
+       detail: "unexpected text after \"end_header\": #{inspect(Enum.join(extra, " "))}"
+     )}
   end
 
   defp parse_directive(["comment" | words], line, rest, _offset, next_offset, acc) do
-    parse_body(rest, next_offset, add_comment(acc, :comment, words, line))
+    parse_body(rest, next_offset, %{
+      acc
+      | comments: [comment(:comment, words, line) | acc.comments]
+    })
   end
 
   defp parse_directive(["obj_info" | words], line, rest, _offset, next_offset, acc) do
-    parse_body(rest, next_offset, add_comment(acc, :obj_info, words, line))
+    parse_body(rest, next_offset, %{
+      acc
+      | comments: [comment(:obj_info, words, line) | acc.comments]
+    })
   end
 
   defp parse_directive(["element", name, count], _line, rest, offset, next_offset, acc) do
-    case Integer.parse(count) do
-      {n, ""} when n >= 0 ->
+    cond do
+      Enum.any?(acc.elements, fn {existing, _, _} -> existing == name end) ->
+        {:error,
+         Error.new(:bad_header,
+           offset: offset,
+           element: name,
+           detail: "duplicate element name"
+         )}
+
+      match?({n, ""} when n >= 0, Integer.parse(count)) ->
+        {n, ""} = Integer.parse(count)
         parse_body(rest, next_offset, %{acc | elements: [{name, n, []} | acc.elements]})
 
-      _ ->
+      true ->
         {:error,
          Error.new(:bad_header,
            offset: offset,
@@ -280,26 +339,40 @@ defmodule Ply.Header do
      )}
   end
 
-  defp add_comment(acc, kind, words, line) do
+  defp finish(acc, data_offset) do
+    {:ok,
+     %__MODULE__{
+       format: acc.format,
+       version: acc.version,
+       elements: acc.elements |> Enum.reverse() |> finalize_elements(),
+       comments: Enum.reverse(acc.comments),
+       data_offset: data_offset
+     }}
+  end
+
+  # Header strings are slices of the source binary, and a sub-binary keeps its
+  # whole parent alive — a short comment would otherwise pin a gigabyte-long
+  # `File.read/1` result for as long as the header is referenced.
+  defp comment(kind, words, line) do
     text =
       case words do
         [] -> ""
         _ -> line |> String.trim() |> String.split(~r/\s+/, parts: 2) |> Enum.at(1, "")
       end
 
-    %{acc | comments: [{kind, text} | acc.comments]}
+    {kind, :binary.copy(text)}
   end
 
   defp parse_property(["list", count_type, value_type, name], offset) do
     with {:ok, count} <- normalize_type(count_type, offset, name),
          {:ok, value} <- normalize_type(value_type, offset, name) do
-      {:ok, Property.list(name, count, value)}
+      {:ok, Property.list(:binary.copy(name), count, value)}
     end
   end
 
   defp parse_property([type, name], offset) do
     with {:ok, type} <- normalize_type(type, offset, name) do
-      {:ok, Property.scalar(name, type)}
+      {:ok, Property.scalar(:binary.copy(name), type)}
     end
   end
 
@@ -326,30 +399,62 @@ defmodule Ply.Header do
      Error.new(:bad_header, offset: offset, detail: "property declared before any element")}
   end
 
-  defp attach_property([{name, count, properties} | rest], property, _offset) do
-    {:ok, [{name, count, [property | properties]} | rest]}
+  defp attach_property([{name, count, properties} | rest], property, offset) do
+    if Enum.any?(properties, &(&1.name == property.name)) do
+      {:error,
+       Error.new(:bad_header,
+         offset: offset,
+         element: name,
+         property: property.name,
+         detail: "duplicate property name"
+       )}
+    else
+      {:ok, [{name, count, [property | properties]} | rest]}
+    end
   end
 
   defp finalize_elements(elements) do
     Enum.map(elements, fn {name, count, properties} ->
-      Element.new(name, count, Enum.reverse(properties))
+      Element.new(:binary.copy(name), count, Enum.reverse(properties))
     end)
   end
 
-  # Takes one line, returning it without its terminator plus the exact
-  # number of bytes consumed. Handles LF, CRLF, and a lone CR; a final
-  # line with no terminator is still returned.
-  @spec take_line(binary()) :: {String.t(), binary(), pos_integer()} | :eof
-  defp take_line(<<>>), do: :eof
+  # Takes one line, returning it without its terminator, the exact number of
+  # bytes consumed, and the terminator style now established for the file.
+  #
+  # `style` disambiguates the one case that cannot be read locally: a lone CR
+  # followed by a body whose first byte is 0x0A looks exactly like CRLF. Once
+  # a file has shown itself to use lone CR, a following `\r\n` is read as a CR
+  # terminator plus a data byte.
+  @typep style :: :unknown | :lf | :crlf | :cr
 
-  defp take_line(binary) do
+  @spec take_line(binary(), style()) :: {String.t(), binary(), pos_integer(), style()} | :eof
+  defp take_line(<<>>, _style), do: :eof
+
+  defp take_line(binary, style) do
     case :binary.match(binary, ["\r\n", "\n", "\r"]) do
       :nomatch ->
-        {binary, <<>>, byte_size(binary)}
+        {binary, <<>>, byte_size(binary), style}
 
       {pos, len} ->
+        len = adjust_for_style(binary, pos, len, style)
         <<line::binary-size(pos), _terminator::binary-size(len), rest::binary>> = binary
-        {line, rest, pos + len}
+        {line, rest, pos + len, detect_style(binary, pos, len, style)}
     end
+  end
+
+  defp adjust_for_style(binary, pos, 2, :cr) do
+    # A CR-terminated file: consume only the CR and leave the following byte
+    # to the body.
+    if :binary.at(binary, pos) == ?\r, do: 1, else: 2
+  end
+
+  defp adjust_for_style(_binary, _pos, len, _style), do: len
+
+  defp detect_style(_binary, _pos, _len, style) when style != :unknown, do: style
+  defp detect_style(_binary, _pos, 2, :unknown), do: :crlf
+
+  defp detect_style(binary, pos, 1, :unknown) do
+    if :binary.at(binary, pos) == ?\r, do: :cr, else: :lf
   end
 end

@@ -6,12 +6,12 @@ defmodule PlyTest do
   describe "info/1" do
     test "reads a header from a path or from file contents" do
       assert {:ok, from_path} = Ply.info(Fixtures.path("ascii_cube.ply"))
-      assert {:ok, from_binary} = Ply.info(Fixtures.read("ascii_cube.ply"))
+      assert {:ok, from_binary} = Ply.info({:binary, Fixtures.read("ascii_cube.ply")})
       assert from_path == from_binary
     end
 
     test "reports a missing file rather than raising" do
-      assert {:error, %{kind: :not_ply}} = Ply.info("does/not/exist.ply")
+      assert {:error, %{kind: :io_error}} = Ply.info("does/not/exist.ply")
     end
 
     test "info!/1 raises" do
@@ -23,9 +23,9 @@ defmodule PlyTest do
     test "decodes vertices and face lists" do
       assert {:ok, ply} = Ply.read(Fixtures.path("ascii_cube.ply"))
 
-      assert length(ply["vertex"]) == 8
+      assert length(ply.elements["vertex"]) == 8
 
-      assert hd(ply["vertex"]) == %{
+      assert hd(ply.elements["vertex"]) == %{
                "x" => 0.0,
                "y" => 0.0,
                "z" => 0.0,
@@ -34,26 +34,26 @@ defmodule PlyTest do
                "blue" => 0
              }
 
-      assert length(ply["face"]) == 6
-      assert hd(ply["face"]) == %{"vertex_indices" => [0, 1, 2, 3]}
+      assert length(ply.elements["face"]) == 6
+      assert hd(ply.elements["face"]) == %{"vertex_indices" => [0, 1, 2, 3]}
     end
 
     test "exposes the header under :__header__" do
       {:ok, ply} = Ply.read(Fixtures.path("ascii_cube.ply"))
-      assert %Header{format: :ascii} = ply[:__header__]
+      assert %Header{format: :ascii} = ply.header
     end
 
     test ":only skips elements the caller does not want" do
       {:ok, ply} = Ply.read(Fixtures.path("ascii_cube.ply"), only: ["vertex"])
 
-      assert Map.has_key?(ply, "vertex")
-      refute Map.has_key?(ply, "face")
+      assert Map.has_key?(ply.elements, "vertex")
+      refute Map.has_key?(ply.elements, "face")
     end
 
     test "property names stay strings so a hostile file cannot fill the atom table" do
       {:ok, ply} = Ply.read(Fixtures.path("ascii_cube.ply"))
 
-      assert ply["vertex"] |> hd() |> Map.keys() |> Enum.all?(&is_binary/1)
+      assert ply.elements["vertex"] |> hd() |> Map.keys() |> Enum.all?(&is_binary/1)
     end
 
     test "read!/2 raises" do
@@ -70,10 +70,10 @@ defmodule PlyTest do
       {:ok, little} = Ply.read(Fixtures.path("binary_le_cube.ply"))
       {:ok, big} = Ply.read(Fixtures.path("binary_be_cube.ply"))
 
-      assert ascii["vertex"] == little["vertex"]
-      assert little["vertex"] == big["vertex"]
-      assert ascii["face"] == little["face"]
-      assert little["face"] == big["face"]
+      assert ascii.elements["vertex"] == little.elements["vertex"]
+      assert little.elements["vertex"] == big.elements["vertex"]
+      assert ascii.elements["face"] == little.elements["face"]
+      assert little.elements["face"] == big.elements["face"]
     end
 
     test "columnar output is byte-identical across all three encodings" do
@@ -98,7 +98,7 @@ defmodule PlyTest do
       {:ok, ply} = Ply.read(Fixtures.path("binary_le_cube.ply"))
       streamed = Fixtures.path("binary_le_cube.ply") |> Ply.stream!("vertex") |> Enum.to_list()
 
-      assert streamed == ply["vertex"]
+      assert streamed == ply.elements["vertex"]
     end
 
     # Reaching a later element means walking everything before it. For binary
@@ -190,7 +190,7 @@ defmodule PlyTest do
       not_a_number
       """
 
-      assert {:error, %{kind: :bad_value, property: "n"}} = Ply.read(source)
+      assert {:error, %{kind: :bad_value, property: "n"}} = Ply.read({:binary, source})
     end
   end
 
@@ -201,14 +201,14 @@ defmodule PlyTest do
       path = Path.join(tmp_dir, "out.ply")
 
       assert :ok =
-               Ply.write(path, original[:__header__], %{
-                 "vertex" => original["vertex"],
-                 "face" => original["face"]
+               Ply.write(path, original.header, %{
+                 "vertex" => original.elements["vertex"],
+                 "face" => original.elements["face"]
                })
 
       assert {:ok, reread} = Ply.read(path)
-      assert reread["vertex"] == original["vertex"]
-      assert reread["face"] == original["face"]
+      assert reread.elements["vertex"] == original.elements["vertex"]
+      assert reread.elements["face"] == original.elements["face"]
     end
 
     @tag :tmp_dir
@@ -216,11 +216,11 @@ defmodule PlyTest do
       {:ok, original} = Ply.read(Fixtures.path("ascii_cube.ply"))
       path = Path.join(tmp_dir, "out_ascii.ply")
 
-      assert :ok = Ply.write(path, original[:__header__], Map.drop(original, [:__header__]))
+      assert :ok = Ply.write(path, original.header, original.elements)
       assert {:ok, reread} = Ply.read(path)
 
-      assert reread["vertex"] == original["vertex"]
-      assert reread["face"] == original["face"]
+      assert reread.elements["vertex"] == original.elements["vertex"]
+      assert reread.elements["face"] == original.elements["face"]
     end
 
     @tag :tmp_dir
@@ -235,7 +235,7 @@ defmodule PlyTest do
 
       assert :ok = Ply.write(path, header, %{"vertex" => rows})
       assert {:ok, reread} = Ply.read(path)
-      assert reread["vertex"] == rows
+      assert reread.elements["vertex"] == rows
     end
 
     @tag :tmp_dir
@@ -250,7 +250,7 @@ defmodule PlyTest do
 
       assert :ok = Ply.write(path, header, %{"vertex" => rows})
       assert {:ok, reread} = Ply.read(path)
-      assert Enum.map(reread["vertex"], & &1["i"]) == Enum.to_list(1..1000)
+      assert Enum.map(reread.elements["vertex"], & &1["i"]) == Enum.to_list(1..1000)
     end
 
     @tag :tmp_dir
@@ -262,7 +262,7 @@ defmodule PlyTest do
 
       path = Path.join(tmp_dir, "mismatch.ply")
 
-      assert {:error, %{kind: :truncated, element: "vertex", detail: detail}} =
+      assert {:error, %{kind: :count_mismatch, element: "vertex", detail: detail}} =
                Ply.write(path, header, %{"vertex" => [%{"x" => 1.0}]})
 
       assert detail =~ "5"

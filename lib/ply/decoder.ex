@@ -4,13 +4,17 @@ defmodule Ply.Decoder do
 
   Row decoding is driven by a *layout* — a flat list of
   `{name, type_or_list_spec}` derived once from the element and reused for
-  every row. Re-deriving it per row is the difference between one pass over
-  a few dozen properties and one pass per row over millions.
+  every row. Re-deriving it per row is the difference between one pass over a
+  few dozen properties and one pass per row over millions.
 
-  Loops thread the remaining binary as the **first** argument of a
-  tail-recursive function, which keeps the BEAM's match-context
-  optimisation alive; splitting the binary up front (for example with
-  `:erlang.split_binary/2`) discards it and reintroduces copying.
+  Binary loops thread the remaining binary as the **first** argument of a
+  tail-recursive function, which keeps the BEAM's match-context optimisation
+  alive; splitting the binary up front discards it and reintroduces copying.
+
+  ASCII input is handled as a list of already-tokenised lines rather than a
+  string that gets re-split on every call. Rejoining a remainder back into a
+  string between chunks makes streaming quadratic — a large file would be
+  re-tokenised once per chunk.
   """
 
   alias Ply.{Element, Error, Property, Types}
@@ -18,20 +22,25 @@ defmodule Ply.Decoder do
   @typedoc "A decoded row: property name to value (or list of values)."
   @type row :: %{String.t() => Types.value() | [Types.value()]}
 
+  @typedoc "ASCII input, pre-split into lines of whitespace-separated tokens."
+  @type lines :: [[String.t()]]
+
   @doc """
   Decodes `count` rows of `element` from the front of a binary body.
 
   Returns the rows, the unconsumed remainder, and the absolute byte offset
-  reached — the offset is threaded through so errors can report where in
-  the file they occurred rather than where in the chunk.
+  reached, so errors can report where in the *file* they occurred rather than
+  where in the chunk. `:first_row` keeps row numbers absolute across chunked
+  reads.
   """
   @spec decode_rows(binary(), Element.t(), Types.endianness(), non_neg_integer(), keyword()) ::
           {:ok, [row()], binary(), non_neg_integer()} | {:error, Error.t()}
   def decode_rows(binary, %Element{} = element, endianness, base_offset, opts \\ []) do
     count = Keyword.get(opts, :count, element.count)
+    first_row = Keyword.get(opts, :first_row, 0)
     layout = layout(element)
 
-    decode_rows_loop(binary, layout, endianness, count, base_offset, element.name, 0, [])
+    decode_rows_loop(binary, layout, endianness, count, base_offset, element.name, first_row, [])
   end
 
   defp decode_rows_loop(rest, _layout, _endian, 0, offset, _name, _row_index, acc) do
@@ -66,45 +75,16 @@ defmodule Ply.Decoder do
     case rest do
       <<count_bin::binary-size(count_size), rest::binary>> ->
         count = Types.decode_scalar(count_bin, count_type, endian)
-        value_size = Types.size(value_type)
-        needed = count * value_size
 
-        cond do
-          not is_integer(count) or count < 0 ->
-            {:error,
-             Error.new(:invalid_list_count,
-               offset: offset,
-               element: element,
-               row: row_index,
-               property: name,
-               detail: "count decoded as #{inspect(count)}"
-             )}
-
-          byte_size(rest) < needed ->
-            {:error,
-             Error.new(:invalid_list_count,
-               offset: offset + count_size,
-               element: element,
-               row: row_index,
-               property: name,
-               detail: "list of #{count} needs #{needed} bytes, #{byte_size(rest)} remain"
-             )}
-
-          true ->
-            <<values_bin::binary-size(needed), rest::binary>> = rest
-            values = decode_packed(values_bin, value_type, endian, count, [])
-            offset = offset + count_size + needed
-
-            decode_row(
-              rest,
-              layout,
-              endian,
-              offset,
-              element,
-              row_index,
-              Map.put(acc, name, values)
-            )
-        end
+        decode_list(
+          rest,
+          {count, count_size, value_type},
+          layout,
+          endian,
+          offset,
+          {element, row_index, name},
+          acc
+        )
 
       _ ->
         {:error,
@@ -147,6 +127,43 @@ defmodule Ply.Decoder do
     end
   end
 
+  # The integer check must precede any arithmetic on `count`: a list whose
+  # count type is a float can decode to :nan, and `:nan * 4` raises
+  # ArithmeticError straight out of a function specced to return an error
+  # tuple.
+  defp decode_list(_rest, {count, _cs, _vt}, _layout, _endian, offset, {element, row, name}, _acc)
+       when not is_integer(count) or count < 0 do
+    {:error,
+     Error.new(:invalid_list_count,
+       offset: offset,
+       element: element,
+       row: row,
+       property: name,
+       detail: "count decoded as #{inspect(count)}"
+     )}
+  end
+
+  defp decode_list(rest, {count, count_size, value_type}, layout, endian, offset, ctx, acc) do
+    {element, row, name} = ctx
+    needed = count * Types.size(value_type)
+
+    if byte_size(rest) < needed do
+      {:error,
+       Error.new(:invalid_list_count,
+         offset: offset + count_size,
+         element: element,
+         row: row,
+         property: name,
+         detail: "list of #{count} needs #{needed} bytes, #{byte_size(rest)} remain"
+       )}
+    else
+      <<values_bin::binary-size(needed), rest::binary>> = rest
+      values = decode_packed(values_bin, value_type, endian, count, [])
+      offset = offset + count_size + needed
+      decode_row(rest, layout, endian, offset, element, row, Map.put(acc, name, values))
+    end
+  end
+
   defp decode_packed(_bin, _type, _endian, 0, acc), do: Enum.reverse(acc)
 
   defp decode_packed(bin, type, endian, remaining, acc) do
@@ -159,30 +176,47 @@ defmodule Ply.Decoder do
   end
 
   @doc """
-  Decodes rows from ASCII text.
+  Splits ASCII body text into lines of tokens.
 
-  Values are whitespace-separated; a list property consumes a count
-  followed by that many values. Rows may span lines in principle, so
-  parsing is driven by the layout rather than by line boundaries.
+  Done once per file; the resulting list is threaded through decoding so no
+  chunk ever re-scans text it has already seen.
   """
-  @spec decode_ascii(binary(), Element.t(), non_neg_integer(), keyword()) ::
-          {:ok, [row()], binary()} | {:error, Error.t()}
-  def decode_ascii(text, %Element{} = element, base_offset, opts \\ []) do
+  @spec tokenize(binary()) :: lines()
+  def tokenize(text) do
+    text
+    |> String.split(["\r\n", "\n", "\r"])
+    |> Enum.map(&String.split(&1, ~r/\s+/, trim: true))
+    |> Enum.reject(&(&1 == []))
+  end
+
+  @doc """
+  Decodes `count` rows from tokenised ASCII lines.
+
+  A row normally occupies exactly one line. A row is allowed to continue onto
+  the next line when the current one runs out of values, since the format
+  defines the body as a value stream rather than a line-oriented table — but
+  **leftover tokens on a line where a row ended are an error**. Ignoring them
+  silently shifts every subsequent row by one value, which corrupts the whole
+  element while still returning `{:ok, _}`.
+  """
+  @spec decode_ascii(lines(), Element.t(), non_neg_integer(), keyword()) ::
+          {:ok, [row()], lines()} | {:error, Error.t()}
+  def decode_ascii(lines, %Element{} = element, base_offset, opts \\ []) do
     count = Keyword.get(opts, :count, element.count)
+    first_row = Keyword.get(opts, :first_row, 0)
     layout = layout(element)
-    tokens = tokenize(text)
 
-    decode_ascii_loop(tokens, layout, count, element.name, base_offset, 0, [])
+    decode_ascii_loop(lines, layout, count, element.name, base_offset, first_row, [])
   end
 
-  defp decode_ascii_loop(tokens, _layout, 0, _element, _offset, _row_index, acc) do
-    {:ok, Enum.reverse(acc), rebuild(tokens)}
+  defp decode_ascii_loop(lines, _layout, 0, _element, _offset, _row_index, acc) do
+    {:ok, Enum.reverse(acc), lines}
   end
 
-  defp decode_ascii_loop(tokens, layout, remaining, element, offset, row_index, acc) do
-    case decode_ascii_row(tokens, layout, element, offset, row_index, %{}) do
-      {:ok, row, tokens} ->
-        decode_ascii_loop(tokens, layout, remaining - 1, element, offset, row_index + 1, [
+  defp decode_ascii_loop(lines, layout, remaining, element, offset, row_index, acc) do
+    case decode_ascii_row(lines, layout, element, offset, row_index, %{}) do
+      {:ok, row, lines} ->
+        decode_ascii_loop(lines, layout, remaining - 1, element, offset, row_index + 1, [
           row | acc
         ])
 
@@ -191,9 +225,28 @@ defmodule Ply.Decoder do
     end
   end
 
-  defp decode_ascii_row(tokens, [], _element, _offset, _row_index, acc), do: {:ok, acc, tokens}
+  defp decode_ascii_row(lines, layout, element, offset, row_index, acc) do
+    case take_row(lines, layout, element, offset, row_index, acc) do
+      {:ok, acc, [], rest_lines} ->
+        {:ok, acc, rest_lines}
 
-  defp decode_ascii_row([], _layout, element, offset, row_index, _acc) do
+      {:ok, _acc, leftover, _rest_lines} ->
+        {:error,
+         Error.new(:bad_value,
+           offset: offset,
+           element: element,
+           row: row_index,
+           detail:
+             "row has #{length(leftover)} unexpected extra value(s): " <>
+               inspect(Enum.take(leftover, 4))
+         )}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp take_row([], _layout, element, offset, row_index, _acc) do
     {:error,
      Error.new(:truncated,
        offset: offset,
@@ -203,8 +256,32 @@ defmodule Ply.Decoder do
      )}
   end
 
-  defp decode_ascii_row(
+  defp take_row([line | rest_lines], layout, element, offset, row_index, acc) do
+    consume(line, rest_lines, layout, element, offset, row_index, acc)
+  end
+
+  defp consume(tokens, rest_lines, [], _element, _offset, _row_index, acc) do
+    {:ok, acc, tokens, rest_lines}
+  end
+
+  # A row may continue onto the following line when values remain to be read.
+  defp consume([], [next | rest_lines], layout, element, offset, row_index, acc) do
+    consume(next, rest_lines, layout, element, offset, row_index, acc)
+  end
+
+  defp consume([], [], _layout, element, offset, row_index, _acc) do
+    {:error,
+     Error.new(:truncated,
+       offset: offset,
+       element: element,
+       row: row_index,
+       detail: "ASCII row ended before all properties were read"
+     )}
+  end
+
+  defp consume(
          [token | tokens],
+         rest_lines,
          [{name, {:list, count_type, value_type}} | layout],
          element,
          offset,
@@ -212,14 +289,22 @@ defmodule Ply.Decoder do
          acc
        ) do
     with {:ok, count} <- parse_token(token, count_type, element, offset, row_index, name),
-         {:ok, values, tokens} <-
-           take_ascii_values(tokens, value_type, count, element, offset, row_index, name, []) do
-      decode_ascii_row(tokens, layout, element, offset, row_index, Map.put(acc, name, values))
+         :ok <- check_list_count(count, element, offset, row_index, name),
+         {:ok, values, tokens, rest_lines} <-
+           take_values(
+             tokens,
+             rest_lines,
+             {value_type, count},
+             {element, offset, row_index, name},
+             []
+           ) do
+      consume(tokens, rest_lines, layout, element, offset, row_index, Map.put(acc, name, values))
     end
   end
 
-  defp decode_ascii_row(
+  defp consume(
          [token | tokens],
+         rest_lines,
          [{name, type} | layout],
          element,
          offset,
@@ -227,30 +312,51 @@ defmodule Ply.Decoder do
          acc
        ) do
     with {:ok, value} <- parse_token(token, type, element, offset, row_index, name) do
-      decode_ascii_row(tokens, layout, element, offset, row_index, Map.put(acc, name, value))
+      consume(tokens, rest_lines, layout, element, offset, row_index, Map.put(acc, name, value))
     end
   end
 
-  defp take_ascii_values(tokens, _type, 0, _element, _offset, _row_index, _name, acc) do
-    {:ok, Enum.reverse(acc), tokens}
+  # The binary path guards this; without the same check here a negative count
+  # never reaches zero and silently eats the rest of the file.
+  defp check_list_count(count, _element, _offset, _row, _name)
+       when is_integer(count) and count >= 0,
+       do: :ok
+
+  defp check_list_count(count, element, offset, row, name) do
+    {:error,
+     Error.new(:invalid_list_count,
+       offset: offset,
+       element: element,
+       row: row,
+       property: name,
+       detail: "count decoded as #{inspect(count)}"
+     )}
   end
 
-  defp take_ascii_values([], _type, _remaining, element, offset, row_index, name, _acc) do
+  defp take_values(tokens, rest_lines, {_type, 0}, _ctx, acc) do
+    {:ok, Enum.reverse(acc), tokens, rest_lines}
+  end
+
+  defp take_values([], [next | rest_lines], spec, ctx, acc) do
+    take_values(next, rest_lines, spec, ctx, acc)
+  end
+
+  defp take_values([], [], _spec, {element, offset, row, name}, _acc) do
     {:error,
      Error.new(:truncated,
        offset: offset,
        element: element,
-       row: row_index,
+       row: row,
        property: name,
        detail: "ASCII list ended early"
      )}
   end
 
-  defp take_ascii_values([token | tokens], type, remaining, element, offset, row_index, name, acc) do
-    with {:ok, value} <- parse_token(token, type, element, offset, row_index, name) do
-      take_ascii_values(tokens, type, remaining - 1, element, offset, row_index, name, [
-        value | acc
-      ])
+  defp take_values([token | tokens], rest_lines, {type, remaining}, ctx, acc) do
+    {element, offset, row, name} = ctx
+
+    with {:ok, value} <- parse_token(token, type, element, offset, row, name) do
+      take_values(tokens, rest_lines, {type, remaining - 1}, ctx, [value | acc])
     end
   end
 
@@ -271,26 +377,16 @@ defmodule Ply.Decoder do
     end
   end
 
-  defp tokenize(text) do
-    text
-    |> String.split(~r/\s+/, trim: true)
-  end
-
-  # ASCII parsing consumes tokens, so the "remainder" is only meaningful
-  # as the untouched tail; callers that need byte-exact remainders should
-  # use the binary path.
-  defp rebuild(tokens), do: Enum.join(tokens, " ")
-
   @doc """
   Decodes a fixed-width element into one packed binary per property.
 
   This is the path for large numeric elements such as Gaussian splats: it
-  avoids materialising millions of boxed BEAM floats, and the result can
-  be handed to `Nx.from_binary/2` without a copy.
+  avoids materialising millions of boxed BEAM floats, and the result can be
+  handed to `Nx.from_binary/2` without a copy.
 
   Output binaries are **little-endian regardless of the source file**, so
-  callers get one predictable layout; big-endian inputs are byte-swapped
-  during extraction.
+  callers get one predictable layout; big-endian input is byte-swapped during
+  extraction.
 
   Returns `{:error, %Ply.Error{kind: :variable_width}}` for elements
   containing list properties, which have no columnar representation.
@@ -328,15 +424,7 @@ defmodule Ply.Decoder do
           width = Property.width(property)
 
           column =
-            slice_column(
-              binary,
-              prop_offset,
-              width,
-              stride,
-              element.count,
-              property.type,
-              endianness
-            )
+            slice_column(binary, prop_offset, width, stride, element.count, endianness)
 
           {{property.name, column}, prop_offset + width}
         end)
@@ -345,27 +433,22 @@ defmodule Ply.Decoder do
     end
   end
 
-  defp slice_column(binary, prop_offset, width, stride, count, type, endianness) do
+  defp slice_column(binary, prop_offset, width, stride, count, endianness) do
     swap? = endianness == :big and width > 1
 
     0..(count - 1)//1
     |> Enum.reduce([], fn row, acc ->
       chunk = :binary.part(binary, row * stride + prop_offset, width)
-      # `:binary.part/2` yields a sub-binary that pins the whole body, so
-      # each field is copied out; the copies are tiny and the parent is
-      # released once the caller drops the source binary.
-      chunk = :binary.copy(chunk)
-      [maybe_swap(chunk, swap?, type) | acc]
+      [maybe_swap(chunk, swap?) | acc]
     end)
     |> Enum.reverse()
     |> IO.iodata_to_binary()
   end
 
-  defp maybe_swap(chunk, false, _type), do: chunk
-
-  defp maybe_swap(chunk, true, _type) do
-    chunk |> :binary.bin_to_list() |> Enum.reverse() |> :binary.list_to_bin()
-  end
+  defp maybe_swap(chunk, false), do: chunk
+  defp maybe_swap(<<a, b>>, true), do: <<b, a>>
+  defp maybe_swap(<<a, b, c, d>>, true), do: <<d, c, b, a>>
+  defp maybe_swap(<<a, b, c, d, e, f, g, h>>, true), do: <<h, g, f, e, d, c, b, a>>
 
   @doc """
   The flat `{name, type}` layout used to drive row decoding.

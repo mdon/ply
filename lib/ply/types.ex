@@ -161,64 +161,106 @@ defmodule Ply.Types do
   def decode_scalar(<<v::little-unsigned-32, _::binary>>, :uint32, :little), do: v
   def decode_scalar(<<v::big-unsigned-32, _::binary>>, :uint32, :big), do: v
 
-  # Float decoding goes through the raw bit pattern so non-finite values
-  # (which BEAM floats cannot hold) are detected instead of raising.
-  # Exponent all-ones means NaN or infinity; the mantissa distinguishes them.
+  # Float decoding inspects the raw bit pattern so non-finite values (which
+  # BEAM floats cannot hold) are detected instead of raising. Exponent
+  # all-ones means NaN or infinity; the mantissa distinguishes them.
+  #
+  # Little-endian input is byte-swapped once with a fixed-width match rather
+  # than a list round trip — this is the hottest path in the library.
   @spec decode_float32(binary(), endianness()) :: float() | :nan | :infinity | :neg_infinity
-  defp decode_float32(raw, endian) do
-    <<sign::1, exp::8, mantissa::23>> =
-      case endian do
-        :little -> reverse_bytes(raw)
-        :big -> raw
-      end
+  defp decode_float32(<<a, b, c, d>>, :little), do: float32_from_big(<<d, c, b, a>>)
+  defp decode_float32(raw, :big), do: float32_from_big(raw)
 
-    cond do
-      exp != 0xFF -> decode_finite_float(raw, endian, 32)
-      mantissa != 0 -> :nan
-      sign == 1 -> :neg_infinity
-      true -> :infinity
-    end
+  defp float32_from_big(<<0::1, 0xFF::8, 0::23>>), do: :infinity
+  defp float32_from_big(<<1::1, 0xFF::8, 0::23>>), do: :neg_infinity
+  defp float32_from_big(<<_::1, 0xFF::8, _::23>>), do: :nan
+
+  defp float32_from_big(bits) do
+    <<value::big-float-32>> = bits
+    value
   end
 
   @spec decode_float64(binary(), endianness()) :: float() | :nan | :infinity | :neg_infinity
-  defp decode_float64(raw, endian) do
-    <<sign::1, exp::11, mantissa::52>> =
-      case endian do
-        :little -> reverse_bytes(raw)
-        :big -> raw
-      end
+  defp decode_float64(<<a, b, c, d, e, f, g, h>>, :little),
+    do: float64_from_big(<<h, g, f, e, d, c, b, a>>)
 
-    cond do
-      exp != 0x7FF -> decode_finite_float(raw, endian, 64)
-      mantissa != 0 -> :nan
-      sign == 1 -> :neg_infinity
-      true -> :infinity
-    end
-  end
+  defp decode_float64(raw, :big), do: float64_from_big(raw)
 
-  defp decode_finite_float(raw, :little, 32) do
-    <<v::little-float-32>> = raw
-    v
-  end
+  defp float64_from_big(<<0::1, 0x7FF::11, 0::52>>), do: :infinity
+  defp float64_from_big(<<1::1, 0x7FF::11, 0::52>>), do: :neg_infinity
+  defp float64_from_big(<<_::1, 0x7FF::11, _::52>>), do: :nan
 
-  defp decode_finite_float(raw, :big, 32) do
-    <<v::big-float-32>> = raw
-    v
-  end
-
-  defp decode_finite_float(raw, :little, 64) do
-    <<v::little-float-64>> = raw
-    v
-  end
-
-  defp decode_finite_float(raw, :big, 64) do
-    <<v::big-float-64>> = raw
-    v
+  defp float64_from_big(bits) do
+    <<value::big-float-64>> = bits
+    value
   end
 
   @spec reverse_bytes(binary()) :: binary()
-  defp reverse_bytes(bin) do
-    bin |> :binary.bin_to_list() |> Enum.reverse() |> :binary.list_to_bin()
+  defp reverse_bytes(<<a, b>>), do: <<b, a>>
+  defp reverse_bytes(<<a, b, c, d>>), do: <<d, c, b, a>>
+  defp reverse_bytes(<<a, b, c, d, e, f, g, h>>), do: <<h, g, f, e, d, c, b, a>>
+
+  @ranges %{
+    int8: {-128, 127},
+    uint8: {0, 255},
+    int16: {-32_768, 32_767},
+    uint16: {0, 65_535},
+    int32: {-2_147_483_648, 2_147_483_647},
+    uint32: {0, 4_294_967_295}
+  }
+
+  # Largest magnitude representable as float32. Beyond this, encoding
+  # silently produces infinity.
+  @float32_max 3.402_823_466_385_288_6e38
+
+  @doc """
+  Checks that a value can be represented by a type without loss.
+
+  `encode_scalar/3` assumes valid input for speed; this is the gate callers
+  use before writing. Without it an out-of-range integer wraps silently —
+  `300` stored as `uchar` becomes `44` — and an oversized float becomes
+  infinity, both of which corrupt a file that reports as written cleanly.
+
+      iex> Ply.Types.check(300, :uint8)
+      {:error, "300 is outside the range of uint8 (0..255)"}
+
+      iex> Ply.Types.check(200, :uint8)
+      :ok
+  """
+  @spec check(term(), t()) :: :ok | {:error, String.t()}
+  def check(value, type) when value in [:nan, :infinity, :neg_infinity] do
+    if type in [:float32, :float64] do
+      :ok
+    else
+      {:error, "#{value} cannot be represented by the integer type #{type}"}
+    end
+  end
+
+  def check(value, type) when type in [:float32, :float64] do
+    cond do
+      not is_number(value) ->
+        {:error, "expected a number for #{type}, got #{inspect(value)}"}
+
+      type == :float32 and abs(value / 1) > @float32_max ->
+        {:error, "#{value} overflows float32 and would be written as infinity"}
+
+      true ->
+        :ok
+    end
+  end
+
+  def check(value, type) when is_integer(value) do
+    {min, max} = Map.fetch!(@ranges, type)
+
+    if value >= min and value <= max do
+      :ok
+    else
+      {:error, "#{value} is outside the range of #{type} (#{min}..#{max})"}
+    end
+  end
+
+  def check(value, type) do
+    {:error, "expected an integer for #{type}, got #{inspect(value)}"}
   end
 
   @doc """
@@ -226,6 +268,8 @@ defmodule Ply.Types do
 
   Accepts the non-finite atoms produced by `decode_scalar/3`, so a
   decode/encode round trip preserves them.
+
+  Assumes the value fits the type — call `check/2` first for untrusted input.
   """
   @spec encode_scalar(value(), t(), endianness()) :: binary()
   def encode_scalar(value, type, endian)
@@ -279,7 +323,7 @@ defmodule Ply.Types do
       "infinity" -> {:ok, :infinity}
       "-inf" -> {:ok, :neg_infinity}
       "-infinity" -> {:ok, :neg_infinity}
-      _ -> parse_ascii_float(text)
+      _ -> text |> parse_ascii_float() |> narrow(type)
     end
   end
 
@@ -292,16 +336,23 @@ defmodule Ply.Types do
 
   defp parse_ascii_float(text) do
     case Float.parse(text) do
-      {v, ""} ->
-        {:ok, v}
-
-      _ ->
-        # `Float.parse/1` rejects integer-looking text such as "1" or "-0",
-        # which C's %g emits for whole numbers.
-        case Integer.parse(text) do
-          {v, ""} -> {:ok, v * 1.0}
-          _ -> :error
-        end
+      {value, ""} -> {:ok, value}
+      _ -> :error
     end
   end
+
+  # Elixir parses ASCII text at float64 precision, so "0.1" in an ASCII file
+  # would decode to 0.1 while the same value in a binary float32 file decodes
+  # to 0.10000000149011612. Rounding through float32 keeps the two formats
+  # agreeing, which is what a reader of the same model in two encodings
+  # expects. Overflow is left as infinity rather than raising, matching how
+  # the binary path reports an out-of-range float.
+  defp narrow({:ok, value}, :float32) when is_float(value) do
+    <<narrowed::little-float-32>> = <<value::little-float-32>>
+    {:ok, narrowed}
+  rescue
+    ArgumentError -> {:ok, if(value > 0, do: :infinity, else: :neg_infinity)}
+  end
+
+  defp narrow(result, _type), do: result
 end

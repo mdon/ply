@@ -4,6 +4,50 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed — from external code review
+
+- `stream!/3` no longer reads the whole file. Binary elements with a
+  computable offset and a fixed row size are now read incrementally via
+  `pread`; the previous implementation read everything up front while the
+  documentation promised the opposite.
+- Writes are validated before encoding. Out-of-range integers wrapped
+  silently (`300` as `uchar` became `44`), oversized floats became infinity,
+  and a list longer than its count type wrote a length of zero — which then
+  read back as an empty list, losing the data with no error reported.
+- Writes are atomic. A rejected write previously left a truncated file whose
+  header lied, destroying whatever was already at that path.
+- A header terminated by a lone CR whose body begins with `0x0A` is no longer
+  off by one byte. The two are indistinguishable read in isolation, so the
+  parser now tracks the terminator style the file has established.
+- ASCII `float32` is narrowed to float32 precision, so a value reads the same
+  from an ASCII file as from a binary one.
+- Non-finite and negative list counts return errors instead of raising
+  `ArithmeticError` or consuming the rest of the file.
+- Extra values on an ASCII row, data past the last element, duplicate element
+  or property names, and text after `end_header` are all reported rather than
+  silently absorbed.
+- Errors from a missing or unreadable file are `:io_error`, not `:not_ply`.
+- Row numbers stay absolute across streaming chunks.
+- Header strings no longer retain the entire source binary.
+- An element positioned past the end of a short file reports `:truncated`
+  rather than raising `ArgumentError`.
+
+### Changed
+
+- A plain string source is now **always a path**; in-memory contents must be
+  passed as `{:binary, contents}`. Sniffing for the magic number misrouted
+  every path beginning with `ply`.
+- `read/2` returns a `%Ply{header: _, elements: _}` struct instead of a map
+  with a magic `:__header__` key.
+- `write/4` count mismatches report `:count_mismatch` rather than
+  `:truncated`, which described the opposite condition.
+- `:only` rejects unknown element names and genuinely skips unwanted ones.
+- Added `Ply.finite?/1`. Term ordering places every number below every atom,
+  so `:nan > 0.5` is `true` and comparison-based filters silently keep the
+  rows they meant to drop.
+
 ## [0.1.0] - 2026-08-21
 
 Initial release.

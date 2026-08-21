@@ -2,14 +2,14 @@ defmodule Ply do
   @moduledoc """
   Reader and writer for the PLY (Stanford Polygon) 3D format.
 
-  PLY stores named, counted *elements* — typically `vertex` and `face` —
-  each with a declared property schema. The header is always ASCII; the
-  body is ASCII, binary little-endian, or binary big-endian.
+  PLY stores named, counted *elements* — typically `vertex` and `face` — each
+  with a declared property schema. The header is always ASCII; the body is
+  ASCII, binary little-endian, or binary big-endian.
 
   ## Choosing a function
 
-  PLY spans two workloads that want opposite handling, so the API splits
-  along that line rather than pretending one call fits both:
+  PLY spans two workloads that want opposite handling, so the API splits along
+  that line rather than pretending one call fits both:
 
       Ply.info/1       header only — cheap and safe on any file, any size
       Ply.read/2       everything, as maps — for meshes and ordinary files
@@ -17,11 +17,19 @@ defmodule Ply do
       Ply.columns!/3   packed binaries per property — for large numeric data
       Ply.write/4      write a header plus rows
 
-  A mesh is kilobytes and wants `read/2`. A Gaussian-splat capture is
-  62 float32 per vertex — 248 bytes each, so a gigabyte file holds about
-  4.2 million rows and 260 million values — and wants `stream!/3` or
-  `columns!/3`. Calling `read/2` on one will not fail; it will just try to
-  build 260 million boxed floats.
+  A mesh is kilobytes and wants `read/2`. A Gaussian-splat capture is 62
+  float32 per vertex — 248 bytes each, so a gigabyte file holds about 4.2
+  million rows and 260 million values — and wants `stream!/3` or `columns!/3`.
+
+  ## Sources
+
+  A plain string is **always a filesystem path**. To read bytes you already
+  hold, wrap them: `{:binary, contents}`. PLY files begin with the letters
+  `ply`, and so do plenty of paths (`plymouth.ply`), so guessing between the
+  two silently opens the wrong thing.
+
+      Ply.info("model.ply")                 # reads the file
+      Ply.info({:binary, contents})         # reads what you pass
 
   ## Examples
 
@@ -32,21 +40,24 @@ defmodule Ply do
 
       # Read a mesh
       {:ok, ply} = Ply.read("model.ply")
-      ply["vertex"] |> hd()
+      hd(ply.elements["vertex"])
       #=> %{"x" => 0.0, "y" => 0.0, "z" => 0.0}
 
       # Walk a large file without loading it
       "capture.ply"
       |> Ply.stream!("vertex")
-      |> Stream.filter(&(&1["opacity"] > 0.5))
+      |> Stream.reject(&(&1["opacity"] == :nan))
       |> Enum.count()
 
   ## Non-finite floats
 
-  BEAM floats cannot represent IEEE NaN or infinity, and real captures
-  contain both. Rather than crashing, those values decode to the atoms
-  `:nan`, `:infinity`, and `:neg_infinity`. Numeric code should expect
-  them — filtering NaN is usually the first thing a splat pipeline does.
+  BEAM floats cannot represent IEEE NaN or infinity, and real captures contain
+  both. Rather than crashing, those values decode to the atoms `:nan`,
+  `:infinity`, and `:neg_infinity`.
+
+  Numeric code must expect them, and comparison operators will not do what you
+  want: BEAM term ordering places every number below every atom, so `:nan > 0.5`
+  is `true`. Filter with `Ply.finite?/1` rather than relying on comparisons.
 
   ## Errors
 
@@ -55,33 +66,51 @@ defmodule Ply do
   property, because "malformed float" is not an actionable report on a
   gigabyte file.
 
-  `stream!/3` raises **during enumeration** — a lazy stream has no way to
-  hand back an error tuple once it has started producing rows.
+  `stream!/3` raises **during enumeration** — a lazy stream has no way to hand
+  back an error tuple once it has started producing rows.
   """
 
-  alias Ply.{Decoder, Element, Error, Header, Types}
+  alias Ply.{Decoder, Element, Error, Header}
+
+  @enforce_keys [:header]
+  defstruct [:header, elements: %{}]
 
   @typedoc "A decoded row: property name to value (or list of values)."
   @type row :: Decoder.row()
 
-  @typedoc """
-  Decoded file contents: element name to its rows, plus the header under
-  `:__header__`.
-  """
-  @type t :: %{optional(String.t()) => [row()], optional(:__header__) => Header.t()}
+  @typedoc "A decoded file: its header, and each element's rows by name."
+  @type t :: %__MODULE__{header: Header.t(), elements: %{String.t() => [row()]}}
 
-  @typedoc "Anything readable: a path, or the file contents themselves."
-  @type source :: Path.t() | binary()
+  @typedoc """
+  A filesystem path, or `{:binary, contents}` for bytes already in memory.
+  """
+  @type source :: Path.t() | {:binary, binary()}
 
   # Enough for any sane header; a file whose header exceeds this is either
   # corrupt or hostile, and reading it all would be the bug.
   @header_probe_bytes 1_048_576
 
   @doc """
+  Whether a decoded value is an ordinary finite number.
+
+  Non-finite floats decode to atoms, and comparing an atom against a number
+  does not raise in Elixir — it returns a confident wrong answer, since every
+  number sorts below every atom. This is the guard to use instead.
+
+      iex> Ply.finite?(1.5)
+      true
+
+      iex> Ply.finite?(:nan)
+      false
+  """
+  @spec finite?(term()) :: boolean()
+  def finite?(value), do: is_number(value)
+
+  @doc """
   Reads only the header.
 
-  Cheap and safe on any file: at most #{@header_probe_bytes} bytes are
-  read regardless of file size.
+  Cheap and safe on any file: at most #{@header_probe_bytes} bytes are read
+  regardless of file size.
 
       {:ok, header} = Ply.info("capture.ply")
       header.format       #=> :binary_little_endian
@@ -94,16 +123,9 @@ defmodule Ply do
     end
   end
 
-  @doc """
-  Same as `info/1`, raising on error.
-  """
+  @doc "Same as `info/1`, raising on error."
   @spec info!(source()) :: Header.t()
-  def info!(source) do
-    case info(source) do
-      {:ok, header} -> header
-      {:error, error} -> raise error
-    end
-  end
+  def info!(source), do: unwrap(info(source))
 
   @doc """
   Reads an entire file into memory.
@@ -113,48 +135,41 @@ defmodule Ply do
 
   ## Options
 
-    * `:only` — element names to decode; others are skipped. Skipping still
-      requires walking variable-width elements, since PLY has no offset table.
+    * `:only` — element names to decode. Others are skipped without building
+      their rows, though variable-width elements must still be walked because
+      PLY has no offset table. Unknown names are an error rather than a
+      silently empty result.
 
   ## Examples
 
       {:ok, ply} = Ply.read("cube.ply", only: ["vertex"])
-      length(ply["vertex"])
+      length(ply.elements["vertex"])
       #=> 8
   """
   @spec read(source(), keyword()) :: {:ok, t()} | {:error, Error.t()}
   def read(source, opts \\ []) do
     with {:ok, binary} <- read_all(source),
-         {:ok, header} <- Header.parse(binary) do
-      only = opts[:only]
-      body = binary_part_from(binary, header.data_offset)
-
-      case decode_elements(body, header, only) do
-        {:ok, decoded} -> {:ok, Map.put(decoded, :__header__, header)}
-        {:error, _} = error -> error
-      end
+         {:ok, header} <- Header.parse(binary),
+         {:ok, only} <- validate_only(header, opts[:only]),
+         {:ok, elements} <- decode_elements(binary, header, only) do
+      {:ok, %__MODULE__{header: header, elements: elements}}
     end
   end
 
   @doc "Same as `read/2`, raising on error."
   @spec read!(source(), keyword()) :: t()
-  def read!(source, opts \\ []) do
-    case read(source, opts) do
-      {:ok, ply} -> ply
-      {:error, error} -> raise error
-    end
-  end
+  def read!(source, opts \\ []), do: unwrap(read(source, opts))
 
   @doc """
   Streams one element's rows lazily.
 
+  Binary files are read incrementally: only `:chunk_size` rows are held at a
+  time, and the file is opened once and closed when enumeration ends. Reaching
+  element *N* requires knowing where it starts, which is arithmetic when every
+  preceding element is fixed width, and a sequential walk otherwise.
+
   Raises `Ply.Error` **during enumeration** rather than returning an error
   tuple, because a stream cannot signal failure once it has begun.
-
-  Reaching element *N* requires walking everything before it, so this is
-  only cheap when all preceding elements are fixed width. The usual mesh
-  layout (fixed `vertex`, then variable `face`) satisfies that for
-  `vertex` but not for anything after `face`.
 
       "capture.ply"
       |> Ply.stream!("vertex")
@@ -163,37 +178,36 @@ defmodule Ply do
   """
   @spec stream!(source(), String.t(), keyword()) :: Enumerable.t()
   def stream!(source, element_name, opts \\ []) do
-    chunk_size = Keyword.get(opts, :chunk_size, 16_384)
+    chunk_size = Keyword.get(opts, :chunk_size, 4_096)
+
+    unless is_integer(chunk_size) and chunk_size > 0 do
+      raise ArgumentError, ":chunk_size must be a positive integer, got #{inspect(chunk_size)}"
+    end
 
     Stream.resource(
-      fn -> stream_start(source, element_name) end,
-      fn state -> stream_next(state, chunk_size) end,
-      fn _ -> :ok end
+      fn -> stream_open(source, element_name, chunk_size) end,
+      &stream_next/1,
+      &stream_close/1
     )
   end
 
   @doc """
   Decodes a fixed-width element into one packed binary per property.
 
-  This is the path for large numeric data. Instead of millions of boxed
-  floats it returns raw bytes per property, ready for `Nx.from_binary/2`:
+  This is the path for large numeric data. Instead of millions of boxed floats
+  it returns raw bytes per property, ready for `Nx.from_binary/2`:
 
       columns = Ply.columns!("capture.ply", "vertex")
       Nx.from_binary(columns["x"], :f32)
 
-  Output is **little-endian regardless of the source file's byte order**,
-  so consumers get one predictable layout.
+  Output is **little-endian regardless of the source file's byte order**, so
+  consumers get one predictable layout.
 
   Raises for elements containing list properties — they have no columnar
   layout.
   """
   @spec columns!(source(), String.t(), keyword()) :: %{String.t() => binary()}
-  def columns!(source, element_name, opts \\ []) do
-    case columns(source, element_name, opts) do
-      {:ok, columns} -> columns
-      {:error, error} -> raise error
-    end
-  end
+  def columns!(source, element_name, opts \\ []), do: unwrap(columns(source, element_name, opts))
 
   @doc "Non-raising form of `columns!/3`."
   @spec columns(source(), String.t(), keyword()) ::
@@ -211,34 +225,17 @@ defmodule Ply do
     end
   end
 
-  # ASCII has no packed representation to slice, so the rows are decoded and
-  # then packed. The result is identical; only the speed advantage is absent,
-  # which is inherent to the format rather than a gap in the implementation.
-  defp pack_ascii_columns(text, element, offset) do
-    if Element.fixed_width?(element) do
-      case Decoder.decode_ascii(text, element, offset) do
-        {:ok, rows, _rest} -> {:ok, pack_rows(rows, element)}
-        {:error, _} = error -> error
-      end
-    else
-      {:error,
-       Error.new(:variable_width,
-         offset: offset,
-         element: element.name,
-         detail: "element contains a list property, which has no fixed columnar layout"
-       )}
-    end
-  end
-
   @doc """
   Writes a PLY file.
 
-  Takes an explicit header because PLY requires element counts and a
-  property schema up front — neither can be inferred reliably from data
-  (map key order is not a schema).
+  Takes an explicit header because PLY requires element counts and a property
+  schema up front — neither can be inferred reliably from data (map key order
+  is not a schema).
 
   `data` maps element names to their rows. Rows may be any Enumerable, so
-  large writes can stream.
+  large writes can stream. Values are range-checked before encoding, and the
+  file is written atomically: a validation failure leaves any existing file at
+  `path` untouched.
 
       header = Ply.Header.build(:binary_little_endian, [
         Ply.Element.new("vertex", 2, [
@@ -251,74 +248,50 @@ defmodule Ply do
   """
   @spec write(Path.t(), Header.t(), %{String.t() => Enumerable.t()}, keyword()) ::
           :ok | {:error, Error.t() | File.posix()}
-  def write(path, %Header{} = header, data, opts \\ []) do
-    Ply.Writer.write(path, header, data, opts)
+  defdelegate write(path, header, data, opts \\ []), to: Ply.Writer
+
+  # --- sources ---------------------------------------------------------
+
+  defp unwrap({:ok, value}), do: value
+  defp unwrap({:error, error}), do: raise(error)
+
+  defp read_probe({:binary, contents}) when is_binary(contents) do
+    {:ok, binary_part(contents, 0, min(byte_size(contents), @header_probe_bytes))}
   end
 
-  defp pack_rows(rows, element) do
-    Map.new(element.properties, fn property ->
-      packed =
-        rows
-        |> Enum.map(&Types.encode_scalar(Map.fetch!(&1, property.name), property.type, :little))
-        |> IO.iodata_to_binary()
-
-      {property.name, packed}
-    end)
-  end
-
-  # --- internals -------------------------------------------------------
-
-  defp read_probe(source) do
-    if ply_binary?(source) do
-      {:ok, binary_part(source, 0, min(byte_size(source), @header_probe_bytes))}
-    else
-      probe_file(source)
-    end
-  end
-
-  defp probe_file(path) do
+  defp read_probe(path) when is_binary(path) do
     case File.open(path, [:read, :binary, :raw]) do
       {:ok, fd} ->
         result = :file.pread(fd, 0, @header_probe_bytes)
         :file.close(fd)
-        interpret_probe(result)
+        interpret_probe(result, path)
 
       {:error, reason} ->
-        {:error, Error.new(:not_ply, detail: "could not open: #{inspect(reason)}")}
+        {:error, io_error(path, reason)}
     end
   end
 
-  defp interpret_probe({:ok, probe}), do: {:ok, probe}
+  defp interpret_probe({:ok, probe}, _path), do: {:ok, probe}
 
-  defp interpret_probe(:eof),
-    do: {:error, Error.new(:not_ply, offset: 0, detail: "file is empty")}
+  defp interpret_probe(:eof, path),
+    do: {:error, Error.new(:not_ply, offset: 0, detail: "#{path} is empty")}
 
-  defp interpret_probe({:error, reason}),
-    do: {:error, Error.new(:not_ply, detail: "could not read: #{inspect(reason)}")}
+  defp interpret_probe({:error, reason}, path), do: {:error, io_error(path, reason)}
 
-  defp read_all(source) do
-    if ply_binary?(source) do
-      {:ok, source}
-    else
-      case File.read(source) do
-        {:ok, binary} ->
-          {:ok, binary}
+  defp read_all({:binary, contents}) when is_binary(contents), do: {:ok, contents}
 
-        {:error, reason} ->
-          {:error, Error.new(:not_ply, detail: "could not read: #{inspect(reason)}")}
-      end
+  defp read_all(path) when is_binary(path) do
+    case File.read(path) do
+      {:ok, binary} -> {:ok, binary}
+      {:error, reason} -> {:error, io_error(path, reason)}
     end
   end
 
-  # A source is file *contents* rather than a path when it already starts
-  # with the PLY magic number. Paths never do.
-  defp ply_binary?(source) when is_binary(source) do
-    match?(<<"ply", _::binary>>, source)
+  defp io_error(path, reason) do
+    Error.new(:io_error, detail: "#{path}: #{:file.format_error(reason)}")
   end
 
-  defp binary_part_from(binary, offset) do
-    binary_part(binary, offset, byte_size(binary) - offset)
-  end
+  # --- element location ------------------------------------------------
 
   defp fetch_element(header, name) do
     case Header.element(header, name) do
@@ -335,15 +308,28 @@ defmodule Ply do
   # byte offset. Binary files with fixed-width predecessors resolve
   # arithmetically; everything else — variable-width predecessors, and all
   # ASCII — has to read what comes before to find out where the target starts.
-  #
-  # The remainder is returned rather than re-sliced by the caller because
-  # ASCII decoding consumes tokens, so there is no byte offset to slice at.
-  @spec locate_element(binary(), Header.t(), String.t()) ::
-          {:ok, binary(), non_neg_integer()} | {:error, Error.t()}
+  # Returns the element's data in the shape its decoder expects — raw bytes
+  # for binary bodies, tokenised lines for ASCII — plus the byte offset.
+  # Both branches must agree on that shape; returning text down one path and
+  # tokens down the other is invisible until a caller hits the rarer branch.
   defp locate_element(binary, header, name) do
     case Header.element_offset(header, name) do
+      {:ok, offset} when offset > byte_size(binary) ->
+        # The offset is arithmetic over the header's declared counts, so a
+        # file shorter than it claims produces a position past the end. Left
+        # unchecked this surfaces as ArgumentError from binary_part/3.
+        {:error,
+         Error.new(:truncated,
+           offset: byte_size(binary),
+           element: name,
+           detail:
+             "the header places this element at byte #{offset}, " <>
+               "but the file is only #{byte_size(binary)} bytes"
+         )}
+
       {:ok, offset} ->
-        {:ok, binary_part_from(binary, offset), offset}
+        rest = binary_part_from(binary, offset)
+        {:ok, as_decoder_input(rest, header), offset}
 
       :variable ->
         walk_to_element(binary, header, name)
@@ -353,15 +339,21 @@ defmodule Ply do
     end
   end
 
+  defp as_decoder_input(rest, header) do
+    if Header.binary?(header), do: rest, else: Decoder.tokenize(rest)
+  end
+
   defp walk_to_element(binary, header, target) do
     endianness = Header.endianness(header) || :little
     body = binary_part_from(binary, header.data_offset)
 
+    start =
+      if Header.binary?(header),
+        do: {:cont, body, header.data_offset},
+        else: {:cont, Decoder.tokenize(body), header.data_offset}
+
     header.elements
-    |> Enum.reduce_while(
-      {:cont, body, header.data_offset},
-      &walk_step(&1, &2, target, endianness, header)
-    )
+    |> Enum.reduce_while(start, &walk_step(&1, &2, target, endianness, header))
     |> case do
       {:ok, _rest, _offset} = ok ->
         ok
@@ -387,23 +379,25 @@ defmodule Ply do
   end
 
   defp skip_element(rest, element, endianness, offset, header) do
-    # ASCII rows have no fixed byte width even when the schema is fixed
-    # width, so only binary files can skip by arithmetic.
+    # ASCII rows have no fixed byte width even when the schema is fixed width,
+    # so only binary files can skip by arithmetic.
     if Header.binary?(header) and Element.fixed_width?(element) do
-      size = Element.byte_size(element)
-
-      if byte_size(rest) >= size do
-        {:ok, binary_part(rest, size, byte_size(rest) - size), offset + size}
-      else
-        {:error,
-         Error.new(:truncated,
-           offset: offset,
-           element: element.name,
-           detail: "cannot skip past end of data"
-         )}
-      end
+      skip_bytes(rest, Element.byte_size(element), element, offset)
     else
       skip_by_decoding(rest, element, endianness, offset, header)
+    end
+  end
+
+  defp skip_bytes(rest, size, element, offset) do
+    if byte_size(rest) >= size do
+      {:ok, binary_part(rest, size, byte_size(rest) - size), offset + size}
+    else
+      {:error,
+       Error.new(:truncated,
+         offset: offset + byte_size(rest),
+         element: element.name,
+         detail: "needed #{size} bytes to skip this element, #{byte_size(rest)} remain"
+       )}
     end
   end
 
@@ -418,108 +412,268 @@ defmodule Ply do
       # true byte position once text has been skipped. It is retained only as
       # a rough locator for error messages.
       case Decoder.decode_ascii(rest, element, offset) do
-        {:ok, _rows, rest} -> {:ok, rest, offset}
+        {:ok, _rows, lines} -> {:ok, lines, offset}
         {:error, _} = error -> error
       end
     end
   end
 
-  defp decode_elements(body, header, only) do
+  defp binary_part_from(binary, offset) do
+    binary_part(binary, offset, byte_size(binary) - offset)
+  end
+
+  # --- whole-file reading ----------------------------------------------
+
+  defp validate_only(_header, nil), do: {:ok, nil}
+
+  defp validate_only(header, only) when is_list(only) do
+    case Enum.reject(only, &match?({:ok, _}, Header.element(header, &1))) do
+      [] ->
+        {:ok, only}
+
+      unknown ->
+        {:error,
+         Error.new(:no_such_element,
+           element: hd(unknown),
+           detail: "requested via :only — " <> available(header)
+         )}
+    end
+  end
+
+  defp decode_elements(binary, header, only) do
+    body = binary_part_from(binary, header.data_offset)
     endianness = Header.endianness(header) || :little
 
     if Header.binary?(header) do
-      decode_binary_elements(body, header.elements, endianness, header.data_offset, only, %{})
+      decode_all(body, header.elements, endianness, header.data_offset, only, header, %{})
     else
-      decode_ascii_elements(body, header.elements, header.data_offset, only, %{})
+      decode_all(
+        Decoder.tokenize(body),
+        header.elements,
+        endianness,
+        header.data_offset,
+        only,
+        header,
+        %{}
+      )
     end
   end
 
-  defp decode_binary_elements(_body, [], _endian, _offset, _only, acc), do: {:ok, acc}
+  defp decode_all(rest, [], _endian, offset, _only, header, acc) do
+    with :ok <- check_no_trailing_data(rest, offset, header), do: {:ok, acc}
+  end
 
-  defp decode_binary_elements(body, [element | rest_elements], endian, offset, only, acc) do
-    case Decoder.decode_rows(body, element, endian, offset) do
-      {:ok, rows, rest, offset} ->
-        acc = if wanted?(element.name, only), do: Map.put(acc, element.name, rows), else: acc
-        decode_binary_elements(rest, rest_elements, endian, offset, only, acc)
+  defp decode_all(rest, [element | elements], endian, offset, only, header, acc) do
+    if wanted?(element.name, only) do
+      case decode_one(rest, element, endian, offset, header) do
+        {:ok, rows, rest, offset} ->
+          decode_all(
+            rest,
+            elements,
+            endian,
+            offset,
+            only,
+            header,
+            Map.put(acc, element.name, rows)
+          )
 
-      {:error, _} = error ->
-        error
+        {:error, _} = error ->
+          error
+      end
+    else
+      case skip_element(rest, element, endian, offset, header) do
+        {:ok, rest, offset} -> decode_all(rest, elements, endian, offset, only, header, acc)
+        {:error, _} = error -> error
+      end
     end
   end
 
-  defp decode_ascii_elements(_text, [], _offset, _only, acc), do: {:ok, acc}
+  defp decode_one(rest, element, endian, offset, header) do
+    if Header.binary?(header) do
+      Decoder.decode_rows(rest, element, endian, offset)
+    else
+      case Decoder.decode_ascii(rest, element, offset) do
+        {:ok, rows, lines} -> {:ok, rows, lines, offset}
+        {:error, _} = error -> error
+      end
+    end
+  end
 
-  defp decode_ascii_elements(text, [element | rest_elements], offset, only, acc) do
-    case Decoder.decode_ascii(text, element, offset) do
-      {:ok, rows, rest} ->
-        acc = if wanted?(element.name, only), do: Map.put(acc, element.name, rows), else: acc
-        decode_ascii_elements(rest, rest_elements, offset, only, acc)
+  # Data past the last declared element means the header and the body
+  # disagree. Ignoring it is what lets a corrupt file read back cleanly.
+  defp check_no_trailing_data(rest, offset, header) do
+    leftover =
+      if Header.binary?(header) do
+        byte_size(rest)
+      else
+        rest |> List.flatten() |> length()
+      end
 
-      {:error, _} = error ->
-        error
+    if leftover == 0 do
+      :ok
+    else
+      unit = if Header.binary?(header), do: "byte(s)", else: "value(s)"
+
+      {:error,
+       Error.new(:trailing_data,
+         offset: offset,
+         detail: "#{leftover} #{unit} remain after the last declared element"
+       )}
     end
   end
 
   defp wanted?(_name, nil), do: true
   defp wanted?(name, only), do: name in only
 
-  # --- streaming -------------------------------------------------------
-
-  defp stream_start(source, element_name) do
-    header = info!(source)
-
-    element =
-      case Header.element(header, element_name) do
-        {:ok, element} ->
-          element
-
-        :error ->
-          raise Error.new(:no_such_element, element: element_name, detail: available(header))
+  # ASCII has no packed representation to slice, so the rows are decoded and
+  # then packed. The result is identical; only the speed advantage is absent,
+  # which is inherent to the format rather than a gap in the implementation.
+  defp pack_ascii_columns(lines, element, offset) do
+    if Element.fixed_width?(element) do
+      case Decoder.decode_ascii(lines, element, offset) do
+        {:ok, rows, _rest} -> {:ok, pack_rows(rows, element)}
+        {:error, _} = error -> error
       end
-
-    binary =
-      case read_all(source) do
-        {:ok, binary} -> binary
-        {:error, error} -> raise error
-      end
-
-    {rest, offset} =
-      case locate_element(binary, header, element_name) do
-        {:ok, rest, offset} -> {rest, offset}
-        {:error, error} -> raise error
-      end
-
-    %{
-      header: header,
-      element: element,
-      rest: rest,
-      offset: offset,
-      remaining: element.count
-    }
+    else
+      {:error,
+       Error.new(:variable_width,
+         offset: offset,
+         element: element.name,
+         detail: "element contains a list property, which has no fixed columnar layout"
+       )}
+    end
   end
 
-  defp stream_next(%{remaining: 0}, _chunk_size), do: {:halt, :done}
+  defp pack_rows(rows, element) do
+    Map.new(element.properties, fn property ->
+      packed =
+        rows
+        |> Enum.map(
+          &Ply.Types.encode_scalar(Map.fetch!(&1, property.name), property.type, :little)
+        )
+        |> IO.iodata_to_binary()
 
-  defp stream_next(state, chunk_size) do
-    take = min(chunk_size, state.remaining)
-    endianness = Header.endianness(state.header) || :little
+      {property.name, packed}
+    end)
+  end
+
+  # --- streaming -------------------------------------------------------
+
+  defp stream_open(source, element_name, chunk_size) do
+    header = info!(source)
+    element = unwrap(fetch_element(header, element_name))
+
+    base = %{
+      header: header,
+      element: element,
+      endianness: Header.endianness(header) || :little,
+      chunk_size: chunk_size,
+      remaining: element.count,
+      row: 0,
+      fd: nil
+    }
+
+    offset = Header.element_offset(header, element_name)
+
+    if Header.binary?(header) and Element.fixed_width?(element) and match?({:ok, _}, offset) do
+      # The common case, and the only one that can stream without reading what
+      # comes before: a known start offset and a known row size mean each pull
+      # is one `pread` of exactly the bytes it needs.
+      {:ok, start} = offset
+      Map.merge(base, %{mode: :pread, fd: open!(source), offset: start})
+    else
+      # ASCII, a variable-width element, or a variable-width predecessor. The
+      # preceding data has to be read to find where this element starts, and
+      # rows have no fixed size to seek by.
+      binary = unwrap(read_all(source))
+      {rest, offset} = unwrap_pair(locate_element(binary, header, element_name))
+      Map.merge(base, %{mode: :in_memory, rest: rest, offset: offset})
+    end
+  end
+
+  defp unwrap_pair({:ok, rest, offset}), do: {rest, offset}
+  defp unwrap_pair({:error, error}), do: raise(error)
+
+  defp open!({:binary, contents}), do: {:memory, contents}
+
+  defp open!(path) do
+    case File.open(path, [:read, :binary, :raw, {:read_ahead, 262_144}]) do
+      {:ok, fd} -> fd
+      {:error, reason} -> raise io_error(path, reason)
+    end
+  end
+
+  defp stream_close(%{fd: fd}) when is_pid(fd) or is_port(fd), do: :file.close(fd)
+  defp stream_close(_state), do: :ok
+
+  defp stream_next(%{remaining: 0} = state), do: {:halt, state}
+
+  defp stream_next(%{mode: :pread} = state) do
+    take = min(state.chunk_size, state.remaining)
+    bytes = state.element.record_size * take
+    chunk = read_at(state, state.offset, bytes)
+
+    result =
+      Decoder.decode_rows(chunk, state.element, state.endianness, state.offset,
+        count: take,
+        first_row: state.row
+      )
+
+    case result do
+      {:ok, rows, _rest, offset} ->
+        {rows,
+         %{state | offset: offset, remaining: state.remaining - take, row: state.row + take}}
+
+      {:error, error} ->
+        raise error
+    end
+  end
+
+  defp stream_next(%{mode: :in_memory} = state) do
+    take = min(state.chunk_size, state.remaining)
 
     result =
       if Header.binary?(state.header) do
-        Decoder.decode_rows(state.rest, state.element, endianness, state.offset, count: take)
+        Decoder.decode_rows(state.rest, state.element, state.endianness, state.offset,
+          count: take,
+          first_row: state.row
+        )
       else
-        case Decoder.decode_ascii(state.rest, state.element, state.offset, count: take) do
-          {:ok, rows, rest} -> {:ok, rows, rest, state.offset}
+        case Decoder.decode_ascii(state.rest, state.element, state.offset,
+               count: take,
+               first_row: state.row
+             ) do
+          {:ok, rows, lines} -> {:ok, rows, lines, state.offset}
           other -> other
         end
       end
 
-    case result do
-      {:ok, rows, rest, offset} ->
-        {rows, %{state | rest: rest, offset: offset, remaining: state.remaining - take}}
+    emit(result, state, take)
+  end
 
-      {:error, error} ->
-        raise error
+  defp emit({:ok, rows, rest, offset}, %{mode: :in_memory} = state, take) do
+    {rows,
+     %{
+       state
+       | rest: rest,
+         offset: offset,
+         remaining: state.remaining - take,
+         row: state.row + take
+     }}
+  end
+
+  defp emit({:error, error}, _state, _take), do: raise(error)
+
+  defp read_at(%{fd: {:memory, contents}}, offset, want) do
+    available = max(byte_size(contents) - offset, 0)
+    binary_part(contents, offset, min(want, available))
+  end
+
+  defp read_at(%{fd: fd}, offset, want) do
+    case :file.pread(fd, offset, want) do
+      {:ok, data} -> data
+      :eof -> <<>>
+      {:error, reason} -> raise Error.new(:io_error, detail: inspect(reason))
     end
   end
 end
